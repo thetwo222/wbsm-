@@ -8,7 +8,8 @@ const P_VISIBLE = 156, P_FILL = 163, P_ART = 152, P_LABEL = 151;
 
 let selectionRefs = [];
 let currentType = "GAPOWR";
-const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"]]);
+const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
+                          [48, "GI"], [49, "MTNK"], [50, "GIICON"]]);
 const typeByRef = new Map();
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
@@ -106,7 +107,10 @@ function render(refs) {
   const bgs = [...nodes.values()]
     .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith(".png") ? [n.props.get(P_ART)] : []));
   console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] visible bars=[${fills.join(", ")}] qty=[${qty.join(", ")}]`);
-  console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] logs=[${log.join(" | ")}]`);
+  const slotArts = [...nodes.entries()]
+    .filter(([, n]) => isVis(n) && n.props.get(P_ART)?.endsWith("ICON.SHP"))
+    .map(([id, n]) => `${id}:${n.props.get(P_ART)}`);
+  console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] logs=[${log.join(" | ")}]`);
   log.length = 0;
 }
 
@@ -137,3 +141,8 @@ render(makeRefs(Array(25).fill(45)));                    // 25: one cameo x25, n
 render(makeRefs([...Array(20).fill(45), ...Array(15).fill(46), ...Array(5).fill(47)]));
 render(makeRefs([1, 2, 3, 4]));                          // back to normal multi
 render([]);                                              // hidden again
+
+console.log("== infantry after power/tank ==");
+render(makeRefs([...Array(12).fill(45), ...Array(12).fill(49)])); // 12 GAPOWR + 12 MTNK
+render(makeRefs(Array(20).fill(48)));                   // 20 GI
+render(makeRefs(Array(20).fill(46)));                   // 20 E1

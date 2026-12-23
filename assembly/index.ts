@@ -110,7 +110,7 @@ const SLOT_ART_W: i64 = 48;
 const SLOT_ART_H: i64 = 36;
 const SLOT_BAR_W: i64 = 48;
 const SLOT_BAR_H: i64 = 6;
-const SLOT_NODES: i32 = 6; // fallback, type, base, cameo, bar, qty text
+const SLOT_NODES: i32 = 3; // cameo image, HP bar, qty text
 // When more than this many units are selected the grid cannot show one
 // cameo + HP bar per unit; switch to per-type "cameo xN" aggregation.
 const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
@@ -125,7 +125,7 @@ let bufProps: usize = 0;    // 80 bytes: 5 PropValues
 let bufScratch: usize = 0;  // 32 bytes: scalar out / len_out / rules key
 let bufDigits: usize = 0;   // 24 bytes: decimal conversion scratch
 let bufUnits: usize = 0;    // 192 bytes: up to 24 selected unit refs
-let slotsBase: usize = 0;   // 24 * 6 * 8 bytes: slot node handles
+let slotsBase: usize = 0;   // 24 * 3 * 8 bytes: slot node handles
 let slotsCache: usize = 0;  // 24 * 4 * 4 bytes: art hashes + bar fill / qty hash
 let typeCache: usize = 0;   // 16 * 56 bytes: tyId -> resolved cameo stem
 let aggTypes: usize = 0;    // 24 * 4 bytes: distinct TechnoType IDs in aggregate mode
@@ -169,6 +169,7 @@ let cacheExtra: u32 = 0;
 let cacheMultiShown: i32 = 0;
 let cacheMultiCount: u32 = 0;
 let cacheAggregate: bool = false;
+let cacheSelectionHash: u32 = 0;
 let aggDistinct: i32 = 0;
 
 function ensureBuffers(): void {
@@ -317,22 +318,28 @@ function slotNode(slot: i32, which: i32): i64 {
 
 function setSlotVisible(slot: i32, visible: bool): void {
   let v: i64 = visible ? 1 : 0;
-  for (let k: i32 = 0; k < 4; k++) {
-    client_set(slotNode(slot, k), P_VISIBLE, v);
+  client_set(slotNode(slot, 0), P_VISIBLE, v);
+  client_set(slotNode(slot, 1), P_VISIBLE, visible && !cacheAggregate ? 1 : 0);
+  client_set(slotNode(slot, 2), P_VISIBLE, visible && cacheAggregate ? 1 : 0);
+}
+
+/// Clear every cameo / bar / quantity cache so the next render rewrites all
+/// node properties unconditionally (e.g. after the selection changes).
+function clearSlotCaches(): void {
+  for (let i: i32 = 0; i < SLOT_COUNT * 4; i++) store<u32>(slotsCache + i * 4, 0);
+  for (let i: i32 = 0; i < TYPE_CACHE_SLOTS; i++) {
+    store<u32>(typeCache + i * TYPE_CACHE_ENTRY, 0);
   }
-  client_set(slotNode(slot, 4), P_VISIBLE, visible && !cacheAggregate ? 1 : 0);
-  client_set(slotNode(slot, 5), P_VISIBLE, visible && cacheAggregate ? 1 : 0);
 }
 
 /// Switch a shown grid between per-unit HP bars and per-type "xN" labels.
 function setAggregate(agg: bool): void {
   if (cacheAggregate == agg) return;
   cacheAggregate = agg;
-  // The 4th cache word holds either a bar fill or a quantity-text hash.
-  for (let i: i32 = 0; i < SLOT_COUNT * 4; i++) store<u32>(slotsCache + i * 4, 0);
+  clearSlotCaches();
   for (let i: i32 = 0; i < cacheMultiShown; i++) {
-    client_set(slotNode(i, 4), P_VISIBLE, agg ? 0 : 1);
-    client_set(slotNode(i, 5), P_VISIBLE, agg ? 1 : 0);
+    client_set(slotNode(i, 1), P_VISIBLE, agg ? 0 : 1);
+    client_set(slotNode(i, 2), P_VISIBLE, agg ? 1 : 0);
   }
 }
 
@@ -430,15 +437,12 @@ function buildMultiPanel(): void {
     let barX = x + 3;
     let barY = y + 10;
     let base = slotsBase + i * SLOT_NODES * 8;
-    let fb = place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0);
-    store<i64>(base, fb);
-    if (fb == 0) continue;
-    client_set_bytes(fb, P_ART, bufScratch + 20, 10);
-    store<i64>(base + 8, place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0));
-    store<i64>(base + 16, place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0));
-    store<i64>(base + 24, place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0));
-    store<i64>(base + 32, place(KIND_BAR, barX, barY, SLOT_BAR_W, SLOT_BAR_H, 0));
-    store<i64>(base + 40, place(KIND_TEXT, x + 3, y + 4, SLOT_BAR_W, 14, 0));
+    let img = place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0);
+    store<i64>(base, img);
+    if (img == 0) continue;
+    client_set_bytes(img, P_ART, bufScratch + 20, 10); // XXICON.SHP
+    store<i64>(base + 8, place(KIND_BAR, barX, barY, SLOT_BAR_W, SLOT_BAR_H, 0));
+    store<i64>(base + 16, place(KIND_TEXT, x + 3, y + 4, SLOT_BAR_W, 14, 0));
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
       client_set(load<i64>(base + k * 8), P_VISIBLE, 0);
     }
@@ -504,6 +508,7 @@ function selection(): i32 {
   let q = bufQuery;
   let count: i32 = 0;
   let after: i64 = 0;
+  let h: u32 = 0x811C9DC5;
   while (true) {
     store<i64>(q + 48, after);
     if (client_find(q, 80, bufOut, 64, bufOut + 512) != 0) break;
@@ -511,14 +516,20 @@ function selection(): i32 {
     let next = load<i64>(bufOut + 520);
     if (n > 0) {
       for (let i: i32 = 0; i < n; i++) {
-        if (count < SLOT_COUNT) {
-          store<i64>(bufUnits + count * 8, load<i64>(bufOut + i * 8));
-        }
+        let r = load<i64>(bufOut + i * 8);
+        if (count < SLOT_COUNT) store<i64>(bufUnits + count * 8, r);
+        h = (h ^ <u32>(r & 0xFFFFFFFF)) * 0x01000193;
+        h = (h ^ <u32>((r >> 32) & 0xFFFFFFFF)) * 0x01000193;
         count++;
       }
     }
     if (next == 0) break;
     after = next;
+  }
+  h = (h ^ <u32>count) * 0x01000193;
+  if (h != cacheSelectionHash) {
+    cacheSelectionHash = h;
+    clearSlotCaches();
   }
   return count;
 }
@@ -924,11 +935,11 @@ function renderMulti(count: i32): void {
     let cCameo = load<u32>(cacheOff + 8);
     let cFill = <i32>load<u32>(cacheOff + 12);
 
-    let hCameo = setCameoArt(slotNode(i, 3), cCameo, stemPtr, stemLen);
+    let hCameo = setCameoArt(slotNode(i, 0), cCameo, stemPtr, stemLen);
     if (hCameo != cCameo) { store<u32>(cacheOff + 8, hCameo); }
 
     let percent = healthPercent(unit);
-    if (cFill != percent && client_set(slotNode(i, 4), P_FILL, <i64>percent) == 0) {
+    if (cFill != percent && client_set(slotNode(i, 1), P_FILL, <i64>percent) == 0) {
       store<u32>(cacheOff + 12, <u32>percent);
     }
   }
@@ -1000,14 +1011,14 @@ function renderAggregate(count: i32): void {
 
     let cacheOff = slotsCache + i * 16;
     let cCameo = load<u32>(cacheOff + 8);
-    let hCameo = setCameoArt(slotNode(i, 3), cCameo, stemPtr, stemLen);
+    let hCameo = setCameoArt(slotNode(i, 0), cCameo, stemPtr, stemLen);
     if (hCameo != cCameo) store<u32>(cacheOff + 8, hCameo);
 
     textLen = 0;
     emitByte(120); // 'x'
     emitNum(<i64>load<u32>(aggCounts + i * 4));
     let cQty = load<u32>(cacheOff + 12);
-    let hQty = setTextCached(slotNode(i, 5), cQty);
+    let hQty = setTextCached(slotNode(i, 2), cQty);
     if (hQty != cQty) store<u32>(cacheOff + 12, hQty);
   }
 }
