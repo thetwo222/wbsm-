@@ -4,10 +4,12 @@ import fs from "node:fs";
 const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
 const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
-const P_VISIBLE = 156, P_FILL = 163, P_ART = 152;
+const P_VISIBLE = 156, P_FILL = 163, P_ART = 152, P_LABEL = 151;
 
 let selectionRefs = [];
 let currentType = "GAPOWR";
+const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"]]);
+const typeByRef = new Map();
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
 const log = [];
@@ -28,7 +30,7 @@ const imports = {
   "vera:client@1.0": {
     client_log(ptr, len) { log.push(str(mem, ptr, len)); },
     client_name_of(kind, id, out, cap, lenOut) {
-      const s = kind === 0 ? currentType : kind === 1 ? "120MM" : "Heavy";
+      const s = kind === 0 ? (typeById.get(id) ?? currentType) : kind === 1 ? "120MM" : "Heavy";
       putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
     },
     client_rules_get(sec, secLen, key, keyLen, out, cap, lenOut) {
@@ -42,7 +44,7 @@ const imports = {
     client_get(ref, prop, out) {
       const hp = (Number(ref) % 4) * 25 + 25;
       const table = {
-        [P_TYPE]: 45, [P_HEALTH]: hp, [P_STRENGTH]: 100,
+        [P_TYPE]: typeByRef.get(Number(ref)) ?? 45, [P_HEALTH]: hp, [P_STRENGTH]: 100,
         [P_HEALTH_PERCENT]: hp, [P_ARMOR]: 2, [P_PRIMARY_WEAPON]: 11,
       };
       if (!(prop in table)) return 1;
@@ -62,10 +64,12 @@ const imports = {
       return 0;
     },
     client_find(query, len, out, cap, res) {
-      const n = Math.min(selectionRefs.length, cap);
-      for (let i = 0; i < n; i++) putI64(mem, out + i * 8, selectionRefs[i]);
-      putI32(mem, res, n);
-      putI64(mem, res + 8, 0);
+      const after = Number(new DataView(mem.buffer).getBigInt64(query + 48, true));
+      const slice = selectionRefs.slice(after, after + cap);
+      for (let i = 0; i < slice.length; i++) putI64(mem, out + i * 8, slice[i]);
+      putI32(mem, res, slice.length);
+      const next = after + slice.length;
+      putI64(mem, res + 8, next < selectionRefs.length ? next : 0);
       return 0;
     },
     client_node_create(kind, parent, props, len, out) {
@@ -89,15 +93,19 @@ function render(refs) {
   const visible = [...nodes.entries()]
     .filter(([, n]) => Number(n.props.get(P_VISIBLE)) === 1)
     .map(([id, n]) => `${id}:k${n.kind}`);
+  const isVis = (n) => Number(n.props.get(P_VISIBLE)) === 1;
   const fills = [...nodes.entries()]
-    .filter(([, n]) => n.kind === 7 && n.props.get(P_FILL) !== undefined)
+    .filter(([, n]) => n.kind === 7 && isVis(n) && n.props.has(P_FILL))
     .map(([id, n]) => `${id}=${Number(n.props.get(P_FILL))}`);
+  const qty = [...nodes.entries()]
+    .filter(([, n]) => n.kind === 0 && isVis(n) && /^x\d+$/.test(n.props.get(P_LABEL) ?? ""))
+    .map(([id, n]) => `${id}:${n.props.get(P_LABEL)}`);
   console.log(`selection=${refs.length} visibleNodes=${visible.length} visible=[${visible.join(", ")}]`);
   const arts = [...nodes.values()]
     .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith("ICON.SHP") ? [n.props.get(P_ART)] : []));
   const bgs = [...nodes.values()]
     .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith(".png") ? [n.props.get(P_ART)] : []));
-  console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] bar fills=[${fills.join(", ")}]`);
+  console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] visible bars=[${fills.join(", ")}] qty=[${qty.join(", ")}]`);
   console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] logs=[${log.join(" | ")}]`);
   log.length = 0;
 }
@@ -113,3 +121,19 @@ for (const t of ["GAPILE", "YACNST", "GACNST", "NAPOWR", "GAWEAP",
   console.log(`-- type=${t}`);
   render([1]);
 }
+
+function makeRefs(typeIds) {
+  typeByRef.clear();
+  return typeIds.map((tyId, i) => {
+    const ref = 1000 + i;
+    typeByRef.set(ref, tyId);
+    return ref;
+  });
+}
+
+console.log("== aggregation threshold ==");
+render(makeRefs(Array(24).fill(45)));                    // 24: full grid + bars
+render(makeRefs(Array(25).fill(45)));                    // 25: one cameo x25, no bars
+render(makeRefs([...Array(20).fill(45), ...Array(15).fill(46), ...Array(5).fill(47)]));
+render(makeRefs([1, 2, 3, 4]));                          // back to normal multi
+render([]);                                              // hidden again

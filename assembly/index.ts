@@ -110,7 +110,10 @@ const SLOT_ART_W: i64 = 48;
 const SLOT_ART_H: i64 = 36;
 const SLOT_BAR_W: i64 = 48;
 const SLOT_BAR_H: i64 = 6;
-const SLOT_NODES: i32 = 5; // fallback, type, base, cameo, bar
+const SLOT_NODES: i32 = 6; // fallback, type, base, cameo, bar, qty text
+// When more than this many units are selected the grid cannot show one
+// cameo + HP bar per unit; switch to per-type "cameo xN" aggregation.
+const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
 
 // ------------------------------------------------------------------ Buffers
 // Allocated once in client_init so the module has no Wasm start section.
@@ -122,9 +125,11 @@ let bufProps: usize = 0;    // 80 bytes: 5 PropValues
 let bufScratch: usize = 0;  // 32 bytes: scalar out / len_out / rules key
 let bufDigits: usize = 0;   // 24 bytes: decimal conversion scratch
 let bufUnits: usize = 0;    // 192 bytes: up to 24 selected unit refs
-let slotsBase: usize = 0;   // 24 * 5 * 8 bytes: slot node handles
-let slotsCache: usize = 0;  // 24 * 4 * 4 bytes: art hashes + bar fill
+let slotsBase: usize = 0;   // 24 * 6 * 8 bytes: slot node handles
+let slotsCache: usize = 0;  // 24 * 4 * 4 bytes: art hashes + bar fill / qty hash
 let typeCache: usize = 0;   // 16 * 56 bytes: tyId -> resolved cameo stem
+let aggTypes: usize = 0;    // 24 * 4 bytes: distinct TechnoType IDs in aggregate mode
+let aggCounts: usize = 0;   // 24 * 4 bytes: unit counts per distinct type
 
 let textLen: i32 = 0;
 
@@ -163,6 +168,8 @@ let cacheCombat: u32 = 0;
 let cacheExtra: u32 = 0;
 let cacheMultiShown: i32 = 0;
 let cacheMultiCount: u32 = 0;
+let cacheAggregate: bool = false;
+let aggDistinct: i32 = 0;
 
 function ensureBuffers(): void {
   if (bufText != 0) return;
@@ -177,6 +184,8 @@ function ensureBuffers(): void {
   slotsBase = heap.alloc(SLOT_COUNT * SLOT_NODES * 8);
   slotsCache = heap.alloc(SLOT_COUNT * 4 * 4);
   typeCache = heap.alloc(<usize>(TYPE_CACHE_SLOTS * TYPE_CACHE_ENTRY));
+  aggTypes = heap.alloc(SLOT_COUNT * 4);
+  aggCounts = heap.alloc(SLOT_COUNT * 4);
   singleNodes = heap.alloc(SINGLE_NODES * 8);
   // "XXICON.SHP" is the generic cameo every installation has.
   let fallback = "XXICON.SHP";
@@ -308,8 +317,22 @@ function slotNode(slot: i32, which: i32): i64 {
 
 function setSlotVisible(slot: i32, visible: bool): void {
   let v: i64 = visible ? 1 : 0;
-  for (let k: i32 = 0; k < SLOT_NODES; k++) {
+  for (let k: i32 = 0; k < 4; k++) {
     client_set(slotNode(slot, k), P_VISIBLE, v);
+  }
+  client_set(slotNode(slot, 4), P_VISIBLE, visible && !cacheAggregate ? 1 : 0);
+  client_set(slotNode(slot, 5), P_VISIBLE, visible && cacheAggregate ? 1 : 0);
+}
+
+/// Switch a shown grid between per-unit HP bars and per-type "xN" labels.
+function setAggregate(agg: bool): void {
+  if (cacheAggregate == agg) return;
+  cacheAggregate = agg;
+  // The 4th cache word holds either a bar fill or a quantity-text hash.
+  for (let i: i32 = 0; i < SLOT_COUNT * 4; i++) store<u32>(slotsCache + i * 4, 0);
+  for (let i: i32 = 0; i < cacheMultiShown; i++) {
+    client_set(slotNode(i, 4), P_VISIBLE, agg ? 0 : 1);
+    client_set(slotNode(i, 5), P_VISIBLE, agg ? 1 : 0);
   }
 }
 
@@ -415,6 +438,7 @@ function buildMultiPanel(): void {
     store<i64>(base + 16, place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0));
     store<i64>(base + 24, place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0));
     store<i64>(base + 32, place(KIND_BAR, barX, barY, SLOT_BAR_W, SLOT_BAR_H, 0));
+    store<i64>(base + 40, place(KIND_TEXT, x + 3, y + 4, SLOT_BAR_W, 14, 0));
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
       client_set(load<i64>(base + k * 8), P_VISIBLE, 0);
     }
@@ -453,9 +477,7 @@ function writeKey(ptr: usize, s: string, len: i32): void {
   for (let i: i32 = 0; i < len; i++) store<u8>(ptr + i, <u8>s.charCodeAt(i));
 }
 
-/// Pages through the local selection, storing up to SLOT_COUNT unit refs.
-/// Returns the total count (which may exceed SLOT_COUNT).
-function selection(): i32 {
+function initFindQuery(): void {
   let q = bufQuery;
   store<i32>(q, 0);                  // scope = 0 (objects)
   store<i32>(q + 4, 0);              // area = 0
@@ -473,7 +495,13 @@ function selection(): i32 {
   store<u8>(q + 67, 0);              // reserved
   store<i32>(q + 68, P_SELECTED);    // prop
   store<i64>(q + 72, 1);             // value
+}
 
+/// Pages through the local selection, storing up to SLOT_COUNT unit refs.
+/// Returns the total count (which may exceed SLOT_COUNT).
+function selection(): i32 {
+  initFindQuery();
+  let q = bufQuery;
   let count: i32 = 0;
   let after: i64 = 0;
   while (true) {
@@ -906,6 +934,84 @@ function renderMulti(count: i32): void {
   }
 }
 
+/// Re-scan the whole selection and group units by TechnoType ID. Called only
+/// when the selection exceeds the grid capacity, so the common path pays
+/// nothing extra. Stores up to SLOT_COUNT distinct types; any further types
+/// are folded into the last displayed group so the total is never lost.
+function scanSelectionAggregate(): void {
+  aggDistinct = 0;
+  initFindQuery();
+  let q = bufQuery;
+  let after: i64 = 0;
+  while (true) {
+    store<i64>(q + 48, after);
+    if (client_find(q, 80, bufOut, 64, bufOut + 512) != 0) break;
+    let n = load<i32>(bufOut + 512);
+    let next = load<i64>(bufOut + 520);
+    for (let i: i32 = 0; i < n; i++) {
+      let tyId = <i32>getProp(load<i64>(bufOut + i * 8), P_TYPE);
+      let idx = -1;
+      for (let k: i32 = 0; k < aggDistinct; k++) {
+        if (<i32>load<u32>(aggTypes + k * 4) == tyId) { idx = k; break; }
+      }
+      if (idx >= 0) {
+        store<u32>(aggCounts + idx * 4, load<u32>(aggCounts + idx * 4) + 1);
+      } else if (aggDistinct < SLOT_COUNT) {
+        store<u32>(aggTypes + aggDistinct * 4, <u32>tyId);
+        store<u32>(aggCounts + aggDistinct * 4, 1);
+        aggDistinct++;
+      } else {
+        let last = (SLOT_COUNT - 1) * 4;
+        store<u32>(aggCounts + last, load<u32>(aggCounts + last) + 1);
+      }
+    }
+    if (next == 0) break;
+    after = next;
+  }
+}
+
+/// Show one cameo + "xN" quantity per distinct type, with no HP bars.
+function renderAggregate(count: i32): void {
+  let shown = aggDistinct;
+  if (cacheMultiShown > shown) {
+    for (let i: i32 = shown; i < cacheMultiShown; i++) setSlotVisible(i, false);
+  } else if (cacheMultiShown < shown) {
+    for (let i: i32 = cacheMultiShown; i < shown; i++) setSlotVisible(i, true);
+  }
+  cacheMultiShown = shown;
+
+  textLen = 0;
+  emitNum(<i64>count);
+  emitStr(" \u4e2a\u5355\u4f4d");
+  cacheMultiCount = setTextCached(nodeMultiCount, cacheMultiCount);
+
+  for (let i: i32 = 0; i < shown; i++) {
+    let tyId = <i32>load<u32>(aggTypes + i * 4);
+    let ce = typeCache + <usize>((tyId & (TYPE_CACHE_SLOTS - 1)) * TYPE_CACHE_ENTRY);
+    let stemPtr: usize = ce + 8;
+    let stemLen: i32;
+    if (load<u32>(ce) == <u32>tyId) {
+      stemLen = <i32>load<u32>(ce + 4);
+    } else {
+      stemLen = resolveTypeCameo(tyId, ce + 8);
+      store<u32>(ce, <u32>tyId);
+      store<u32>(ce + 4, <u32>stemLen);
+    }
+
+    let cacheOff = slotsCache + i * 16;
+    let cCameo = load<u32>(cacheOff + 8);
+    let hCameo = setCameoArt(slotNode(i, 3), cCameo, stemPtr, stemLen);
+    if (hCameo != cCameo) store<u32>(cacheOff + 8, hCameo);
+
+    textLen = 0;
+    emitByte(120); // 'x'
+    emitNum(<i64>load<u32>(aggCounts + i * 4));
+    let cQty = load<u32>(cacheOff + 12);
+    let hQty = setTextCached(slotNode(i, 5), cQty);
+    if (hQty != cQty) store<u32>(cacheOff + 12, hQty);
+  }
+}
+
 // ---------------------------------------------------------------- Callbacks
 export function client_init(): void {
   ensureBuffers();
@@ -926,8 +1032,16 @@ export function client_on_render(dt: f32, alpha: f32): void {
   setMode(mode);
   if (count == 0) return;
   if (mode == 1) {
-    renderMulti(count);
+    let agg = count > AGGREGATE_THRESHOLD;
+    setAggregate(agg);
+    if (agg) {
+      scanSelectionAggregate();
+      renderAggregate(count);
+    } else {
+      renderMulti(count);
+    }
   } else {
+    setAggregate(false);
     renderSingle(load<i64>(bufUnits), count);
   }
 }
