@@ -1,0 +1,115 @@
+// Minimal host simulation for ui.wasm: checks visibility transitions.
+import fs from "node:fs";
+
+const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
+const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
+const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
+const P_VISIBLE = 156, P_FILL = 163, P_ART = 152;
+
+let selectionRefs = [];
+let currentType = "GAPOWR";
+let nextNode = 1;
+const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
+const log = [];
+
+function str(mem, ptr, len) {
+  return Buffer.from(mem.buffer, ptr, len).toString("utf8");
+}
+function putStr(mem, ptr, s) {
+  const b = Buffer.from(s, "utf8");
+  new Uint8Array(mem.buffer, ptr, b.length).set(b);
+  return b.length;
+}
+function putI32(mem, ptr, v) { new DataView(mem.buffer).setInt32(ptr, v, true); }
+function putI64(mem, ptr, v) { new DataView(mem.buffer).setBigInt64(ptr, BigInt(v), true); }
+function getI64(mem, ptr) { return Number(new DataView(mem.buffer).getBigInt64(ptr, true)); }
+
+const imports = {
+  "vera:client@1.0": {
+    client_log(ptr, len) { log.push(str(mem, ptr, len)); },
+    client_name_of(kind, id, out, cap, lenOut) {
+      const s = kind === 0 ? currentType : kind === 1 ? "120MM" : "Heavy";
+      putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
+    },
+    client_rules_get(sec, secLen, key, keyLen, out, cap, lenOut) {
+      const k = str(mem, key, keyLen);
+      let s = "";
+      if (k === "UIName") s = "Name:" + currentType;
+      else if (k === "Image") s = "XX";
+      else return 1; // Cameo= lives in artmd.ini, not exposed by client_rules_get
+      putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
+    },
+    client_get(ref, prop, out) {
+      const hp = (Number(ref) % 4) * 25 + 25;
+      const table = {
+        [P_TYPE]: 45, [P_HEALTH]: hp, [P_STRENGTH]: 100,
+        [P_HEALTH_PERCENT]: hp, [P_ARMOR]: 2, [P_PRIMARY_WEAPON]: 11,
+      };
+      if (!(prop in table)) return 1;
+      putI64(mem, out, table[prop]);
+      return 0;
+    },
+    client_set(ref, prop, value) {
+      const id = Number(ref);
+      if (!nodes.has(id)) throw new Error(`client_set unknown node ${id} prop ${prop} val ${value}; known=${[...nodes.keys()]}`);
+      nodes.get(id).props.set(prop, value);
+      return 0;
+    },
+    client_set_bytes(ref, prop, ptr, len) {
+      const id = Number(ref);
+      if (!nodes.has(id)) throw new Error(`client_set_bytes unknown node ${id} prop ${prop}`);
+      nodes.get(id).props.set(prop, str(mem, ptr, len));
+      return 0;
+    },
+    client_find(query, len, out, cap, res) {
+      const n = Math.min(selectionRefs.length, cap);
+      for (let i = 0; i < n; i++) putI64(mem, out + i * 8, selectionRefs[i]);
+      putI32(mem, res, n);
+      putI64(mem, res + 8, 0);
+      return 0;
+    },
+    client_node_create(kind, parent, props, len, out) {
+      const id = nextNode++;
+      nodes.set(id, { kind, props: new Map() });
+      putI64(mem, out, id);
+      return 0;
+    },
+  },
+};
+
+let mem;
+const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
+mem = inst.exports.memory;
+inst.exports.client_init();
+inst.exports.client_on_start(0, 0);
+
+function render(refs) {
+  selectionRefs = refs;
+  inst.exports.client_on_render(0.016, 0);
+  const visible = [...nodes.entries()]
+    .filter(([, n]) => Number(n.props.get(P_VISIBLE)) === 1)
+    .map(([id, n]) => `${id}:k${n.kind}`);
+  const fills = [...nodes.entries()]
+    .filter(([, n]) => n.kind === 7 && n.props.get(P_FILL) !== undefined)
+    .map(([id, n]) => `${id}=${Number(n.props.get(P_FILL))}`);
+  console.log(`selection=${refs.length} visibleNodes=${visible.length} visible=[${visible.join(", ")}]`);
+  const arts = [...nodes.values()]
+    .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith("ICON.SHP") ? [n.props.get(P_ART)] : []));
+  const bgs = [...nodes.values()]
+    .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith(".png") ? [n.props.get(P_ART)] : []));
+  console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] bar fills=[${fills.join(", ")}]`);
+  console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] logs=[${log.join(" | ")}]`);
+  log.length = 0;
+}
+
+render([]);
+render([1]);
+render([1, 2, 3, 4]);
+render([]);
+render([5]);
+for (const t of ["GAPILE", "YACNST", "GACNST", "NAPOWR", "GAWEAP",
+                 "GAPILL", "NATBNK", "GARADR", "NAPSYB", "E1", "MTNK", "APOC"]) {
+  currentType = t;
+  console.log(`-- type=${t}`);
+  render([1]);
+}

@@ -1,0 +1,29 @@
+diff --git a/src/render/sidebar_chrome_layout_art.rs b/src/render/sidebar_chrome_layout_art.rs
+index 92235fd..1f830ae 100644
+--- a/src/render/sidebar_chrome_layout_art.rs
++++ b/src/render/sidebar_chrome_layout_art.rs
+@@ -214,9 +214,23 @@ impl NamedPictures {
+         let palette = route.decode(SIDEBAR_PALETTE, |asset| {
+             decode_sidebar_palette(asset.bytes).ok()
+         });
++        // Sidebar cameo SHPs (e.g. GIICON.SHP) are indexed against CAMEO.PAL,
++        // not SIDEBAR.PAL. Client nodes that name a cameo draw with the same
++        // palette as the build bar's cameo atlas.
++        let cameo_palette = crate::render::sidebar_cameo_atlas::load_cameo_palette(
++            asset_manager,
++            "cameo.pal",
++        );
+         let mut found = redraw;
+         for name in fresh {
+-            let frames = match palette.as_ref() {
++            let is_cameo = name.len() >= 8
++                && name[name.len() - 8..].eq_ignore_ascii_case("ICON.SHP");
++            let chosen = if is_cameo {
++                cameo_palette.as_ref().or(palette.as_ref())
++            } else {
++                palette.as_ref()
++            };
++            let frames = match chosen {
+                 Some(palette) => render_named(route, palette, &name),
+                 None => [None, None],
+             };

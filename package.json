@@ -1,0 +1,12 @@
+{
+  "name": "selection-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "VERA20K selected-unit panel client module (AssemblyScript)",
+  "scripts": {
+    "build": "python build.py"
+  },
+  "devDependencies": {
+    "assemblyscript": "^0.28.21"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "targets": {
+    "release": {
+      "outFile": "ui.raw.wasm",
+      "optimizeLevel": 3,
+      "shrinkLevel": 1,
+      "noAssert": true,
+      "runtime": "stub",
+      "initialMemory": 2,
+      "exportRuntime": false,
+      "exportStart": "__as_start"
+    }
+  }
+}
