@@ -222,6 +222,37 @@ function emitNum(v: i64): void {
   }
 }
 
+/// Case-insensitive comparison of an armor INI name with a lowercase ASCII
+/// retail armor id.
+function armorEquals(ptr: usize, len: i32, id: string): bool {
+  if (len != id.length) return false;
+  for (let i: i32 = 0; i < len; i++) {
+    let b = load<u8>(ptr + i);
+    if (b >= 65 && b <= 90) b += 32;
+    if (b != <u8>id.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/// Display the armor's authored INI name in Chinese for the 11 retail types;
+/// Ares custom armor names are emitted verbatim (added armors need no rebuild).
+function emitArmorName(ptr: usize, len: i32): void {
+  if (armorEquals(ptr, len, "none")) emitStr("\u65e0");
+  else if (armorEquals(ptr, len, "flak")) emitStr("\u9632\u7206");
+  else if (armorEquals(ptr, len, "plate")) emitStr("\u94a2\u677f");
+  else if (armorEquals(ptr, len, "light")) emitStr("\u8f7b\u7532");
+  else if (armorEquals(ptr, len, "medium")) emitStr("\u4e2d\u7532");
+  else if (armorEquals(ptr, len, "heavy")) emitStr("\u91cd\u7532");
+  else if (armorEquals(ptr, len, "wood")) emitStr("\u6728\u8d28");
+  else if (armorEquals(ptr, len, "steel")) emitStr("\u94a2\u8d28");
+  else if (armorEquals(ptr, len, "concrete")) emitStr("\u6df7\u51dd\u571f");
+  else if (armorEquals(ptr, len, "special_1")) emitStr("\u7279\u6b8a1");
+  else if (armorEquals(ptr, len, "special_2")) emitStr("\u7279\u6b8a2");
+  else {
+    for (let i: i32 = 0; i < len; i++) emitByte(load<u8>(ptr + i));
+  }
+}
+
 function fnv(ptr: usize, len: i32): u32 {
   let h: u32 = 0x811C9DC5;
   for (let i: i32 = 0; i < len; i++) {
@@ -568,14 +599,15 @@ function renderSingle(unit: i64, count: i32): void {
   if (armor < 0) armor = getTypeProp(tyId, P_ARMOR);
   if (armor >= 0) {
     let armorLen = 0;
+    let armorPtr: usize = bufTmp + 176;
     store<i32>(bufScratch + 8, 0);
-    if (client_name_of(NAME_KIND_ARMOR, <i32>armor, bufTmp + 128, 64, bufScratch + 8) == 0) {
+    if (client_name_of(NAME_KIND_ARMOR, <i32>armor, armorPtr, 64, bufScratch + 8) == 0) {
       let n = load<i32>(bufScratch + 8);
       if (n > 0 && n <= 64) armorLen = n;
     }
     emitStr("  \u88c5\u7532 ");
     if (armorLen > 0) {
-      for (let i: i32 = 0; i < armorLen; i++) emitByte(load<u8>(bufTmp + 128 + i));
+      emitArmorName(armorPtr, armorLen);
     } else {
       emitNum(armor);
     }

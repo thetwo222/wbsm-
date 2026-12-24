@@ -165,3 +165,81 @@ index 92235fd..42ab6a1 100644
          assert_eq!(pictures.rendered.pictures.len(), 2);
      }
  }
+diff --git a/src/rules/ares_armor.rs b/src/rules/ares_armor.rs
+index 401754f..d15210a 100644
+--- a/src/rules/ares_armor.rs
++++ b/src/rules/ares_armor.rs
+@@ -126,6 +126,12 @@ impl ArmorCatalog {
+         armor.index() < self.armors.len()
+     }
+ 
++    /// The INI name of an armor index in this catalog (including Ares-added
++    /// custom armor types), for client modules that display armor by name.
++    pub fn name(&self, armor: ArmorId) -> Option<&str> {
++        self.armors.get(armor.index()).map(|a| a.name.as_str())
++    }
++
+     pub(crate) fn valid_saved_state(&self) -> bool {
+         self.armors.len() >= RETAIL_ARMOR_NAMES.len()
+             && self.armors[..RETAIL_ARMOR_NAMES.len()]
+diff --git a/src/rules/ruleset/extensions.rs b/src/rules/ruleset/extensions.rs
+index 7d9e2c0..49f4de5 100644
+--- a/src/rules/ruleset/extensions.rs
++++ b/src/rules/ruleset/extensions.rs
+@@ -7,6 +7,16 @@ use crate::rules::object_type::ObjectCategory;
+ use super::RuleSet;
+ 
+ impl RuleSet {
++    /// The authored name of an armor index: the Ares catalog when Ares plays
++    /// (including custom `[ArmorTypes]` entries), otherwise the retail table.
++    /// Used by client modules to display armor by name rather than by number.
++    pub fn armor_name(&self, armor: crate::rules::armor::ArmorId) -> Option<&str> {
++        if let Some(catalog) = self.ares_armors.as_ref() {
++            return catalog.name(armor);
++        }
++        crate::rules::armor::RETAIL_ARMOR_NAMES.get(armor.index()).copied()
++    }
++
+     /// Ares1003DB30/1003DB50. Both group labels and ordinary type IDs share
+     /// one namespace; callers compare these keys case-insensitively.
+     pub fn type_selection_key<'a>(&'a self, category: ObjectCategory, type_id: &'a str) -> &'a str {
+diff --git a/src/sim/ext_modules/client_reads.rs b/src/sim/ext_modules/client_reads.rs
+index 783b34e..e13097d 100644
+--- a/src/sim/ext_modules/client_reads.rs
++++ b/src/sim/ext_modules/client_reads.rs
+@@ -981,6 +981,11 @@ pub fn lookup(view: &ClientView<'_>, kind: i32, name: &str) -> Result<(i32, Stat
+     })
+ }
+ 
++/// VERA client extension: name kind 8 (a free slot in the retail ABI) resolves
++/// an `ArmorId` to its authored INI name, from the Ares `[ArmorTypes]` catalog
++/// when Ares plays or the retail armor table otherwise.
++const NAME_KIND_ARMOR: i32 = 8;
++
+ /// `client_name_of`, the counterpart of [`lookup`].
+ pub fn name_of(view: &ClientView<'_>, kind: i32, id: i32) -> Result<(String, Status), Invalid> {
+     if !(0..NAME_KINDS).contains(&kind) {
+@@ -1000,6 +1005,14 @@ pub fn name_of(view: &ClientView<'_>, kind: i32, id: i32) -> Result<(String, Sta
+         NAME_ACTION_KIND => action_kind_name(id)
+             .map(named)
+             .ok_or_else(|| Invalid(format!("unknown action kind {id}"))),
++        NAME_KIND_ARMOR => Ok(named(
++            u32::try_from(id).ok().and_then(|index| {
++                view.runtime
++                    .resources
++                    .rules
++                    .armor_name(crate::rules::armor::ArmorId::from_index(index as usize))
++            }),
++        )),
+         _ => name_of_id(
+             view.runtime.simulation.trigger_runtime(),
+             view.runtime.simulation.ext_modules(),
+@@ -1022,7 +1035,7 @@ pub fn has_kind(view: &ClientView<'_>, table: i32, id: i32) -> bool {
+                 || property_name(id).is_some_and(|name| CLIENT_PROPERTIES.contains(&name))
+         }
+         TABLE_NAME_KIND => {
+-            matches!(id, NAME_NOTIFY | NAME_HOTKEY)
++            matches!(id, NAME_NOTIFY | NAME_HOTKEY | NAME_KIND_ARMOR)
+                 || crate::sim::ext_modules::has_kind(rules, table, id)
+         }
+         TABLE_NODE_KIND => (node_kind::TEXT..=node_kind::BAR).contains(&id),

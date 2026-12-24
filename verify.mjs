@@ -15,6 +15,8 @@ const typeByRef = new Map();
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
 const log = [];
+const ARMOR_NAMES = ["none", "flak", "plate", "light", "medium", "heavy",
+                     "wood", "steel", "concrete", "special_1", "special_2"];
 
 function str(mem, ptr, len) {
   return Buffer.from(mem.buffer, ptr, len).toString("utf8");
@@ -31,7 +33,10 @@ const imports = {
   "vera:client@1.0": {
     client_log(ptr, len) { log.push(str(mem, ptr, len)); },
     client_name_of(kind, id, out, cap, lenOut) {
-      const s = kind === 0 ? (typeById.get(id) ?? currentType) : kind === 1 ? "120MM" : "Heavy";
+      const s = kind === 0 ? (typeById.get(id) ?? currentType)
+              : kind === 1 ? "120MM"
+              : kind === 8 ? (ARMOR_NAMES[id] ?? "")
+              : "Heavy";
       putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
     },
     client_rules_get(sec, secLen, key, keyLen, out, cap, lenOut) {
@@ -109,11 +114,19 @@ function render(refs) {
   const slotArts = [...nodes.entries()]
     .filter(([, n]) => isVis(n) && n.props.get(P_ART)?.startsWith("cameo:"))
     .map(([id, n]) => `${id}:${n.props.get(P_ART)}`);
+  const labels = [...nodes.entries()]
+    .filter(([, n]) => isVis(n) && n.kind === 0)
+    .map(([, n]) => n.props.get(P_LABEL) ?? "");
   console.log(`selection=${refs.length} visibleNodes=${visible.length}`);
   console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] visible bars=[${fills.join(", ")}] qty=[${qty.join(", ")}]`);
   console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] logs=[${log.join(" | ")}]`);
+  if (refs.length === 1) console.log(`  labels=[${labels.join(" | ")}]`);
   log.length = 0;
   if (refs.length === 0 && visible.length !== 0) throw new Error("UI not hidden when no selection");
+  if (refs.length === 1) {
+    if (!labels.some((l) => l.includes("装甲 钢板"))) throw new Error("armor name not shown");
+    if (labels.some((l) => l.includes("装甲 2"))) throw new Error("numeric armor still shown");
+  }
 }
 
 render([]);
