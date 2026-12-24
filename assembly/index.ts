@@ -1,12 +1,12 @@
 // VERA20K client module (ui.wasm): bottom-left selected-unit panel.
-// Written in AssemblyScript: compiles to Wasm in ~0.5 s with `npm run build`.
+// AssemblyScript; compiles to Wasm in ~0.5 s with `python build.py`.
 //
-// Portraits come straight from the game's own sidebar cameo SHPs (cameo.mix):
-// `client_rules_get([<Type>], "Cameo")` asks the engine for the exact same
-// resolved cameo ID the build bar uses (including rules Image= inheritance and
-// artmd.ini Cameo=), so no exported PNGs and no baked per-unit table are needed.
-// New mod units just work. All host calls go through `vera:client@1.0`; no
-// simulation imports, no start section, no Wasm GC / reference types.
+// Portraits are never resolved or baked here. Each node's `Art` is literally
+// `cameo:<TechnoType>` (e.g. `cameo:E1`), which the engine renders with the
+// exact same code as the sidebar build bar: rules Image= inheritance,
+// artmd.ini Cameo=, VERA/PCX cameos, cameo.pal and the stock placeholder.
+// Adding a new unit in rules/art requires no change to this module.
+// All host calls go through `vera:client@1.0`; no start section, no Wasm GC.
 
 // --------------------------------------------------------------------- ABI
 @external("vera:client@1.0", "client_log")
@@ -51,7 +51,6 @@ const P_STRENGTH: i32 = 4;
 const P_HEALTH_PERCENT: i32 = 5;
 const P_X: i32 = 6;
 const P_Y: i32 = 7;
-const P_HEIGHT: i32 = 93;
 const P_RANK: i32 = 14;
 const P_EXPERIENCE: i32 = 15;
 const P_AMMO: i32 = 16;
@@ -70,19 +69,11 @@ const P_INITIAL_AMMO: i32 = 129;
 const P_LABEL: i32 = 151;
 const P_ART: i32 = 152;
 const P_WIDTH: i32 = 153;
+const P_HEIGHT: i32 = 93;
 const P_HOLD: i32 = 154;
 const P_VISIBLE: i32 = 156;
 const P_FILL: i32 = 163;
 const P_BACKDROP: i32 = 229;
-
-// Scratch slots inside bufTmp (256 bytes): [0..64) type id, [64..160) UIName,
-// [160..208) resolved cameo stem, [208..256) reserved.
-const STEM_OUT: usize = 160;
-const STEM_CAP: i32 = 48;
-
-// Per-type cameo cache: 16 direct-mapped entries of [u32 tyId, u32 len, 48 bytes stem].
-const TYPE_CACHE_SLOTS: i32 = 32;
-const TYPE_CACHE_ENTRY: usize = 56;
 
 const KIND_TYPE: i64 = 1 << 48;
 const NAME_KIND_TECHNO_TYPE: i32 = 0;
@@ -109,23 +100,23 @@ const SLOT_ART_H: i64 = 36;
 const SLOT_BAR_W: i64 = 48;
 const SLOT_BAR_H: i64 = 6;
 const SLOT_NODES: i32 = 3; // cameo image, HP bar, qty text
-// When more than this many units are selected the grid cannot show one
-// cameo + HP bar per unit; switch to per-type "cameo xN" aggregation.
+// Beyond this many units the grid cannot show one cameo + HP bar per unit;
+// switch to per-type "cameo xN" aggregation.
 const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
 
 // ------------------------------------------------------------------ Buffers
 // Allocated once in client_init so the module has no Wasm start section.
 let bufText: usize = 0;     // 512 bytes: text / art-name builder
-let bufTmp: usize = 0;      // 256 bytes: type name / rules values
+let bufTmp: usize = 0;      // 256 bytes: [0..64) type ID, [64..160) UIName
 let bufQuery: usize = 0;    // 80 bytes: Query + 1 Clause
 let bufOut: usize = 0;      // 528 bytes: 64 find results + FindResult
 let bufProps: usize = 0;    // 80 bytes: 5 PropValues
-let bufScratch: usize = 0;  // 32 bytes: scalar out / len_out / rules key
+let bufScratch: usize = 0;  // 64 bytes: scalar out / len_out / rules key
 let bufDigits: usize = 0;   // 24 bytes: decimal conversion scratch
 let bufUnits: usize = 0;    // 192 bytes: up to 24 selected unit refs
 let slotsBase: usize = 0;   // 24 * 3 * 8 bytes: slot node handles
-let slotsCache: usize = 0;  // 24 * 4 * 4 bytes: art hashes + bar fill / qty hash
-let typeCache: usize = 0;   // 16 * 56 bytes: tyId -> resolved cameo stem
+let slotsCache: usize = 0;  // 24 * 4 * 4 bytes: art hash + bar fill / qty hash
+let singleNodes: usize = 0; // SINGLE_NODES * 8 bytes
 let aggTypes: usize = 0;    // 24 * 4 bytes: distinct TechnoType IDs in aggregate mode
 let aggCounts: usize = 0;   // 24 * 4 bytes: unit counts per distinct type
 
@@ -133,8 +124,7 @@ let textLen: i32 = 0;
 
 // Single-unit panel nodes.
 let nodePanel: i64 = 0;
-let nodeArtFallback: i64 = 0; // XXICON.SHP (always present)
-let nodeArtCameo: i64 = 0;    // resolved sidebar cameo, overlaid on fallback
+let nodeArt: i64 = 0;
 let nodeTitle: i64 = 0;
 let nodeCount: i64 = 0;
 let nodeSubtitle: i64 = 0;
@@ -142,8 +132,7 @@ let nodeHpBar: i64 = 0;
 let nodeStatsHp: i64 = 0;
 let nodeStatsCombat: i64 = 0;
 let nodeStatsExtra: i64 = 0;
-const SINGLE_NODES: i32 = 10;
-let singleNodes: usize = 0; // SINGLE_NODES * 8 bytes
+const SINGLE_NODES: i32 = 9;
 
 // Multi-unit panel backdrop and count label.
 let nodeMultiPanel: i64 = 0;
@@ -152,8 +141,7 @@ let nodeMultiCount: i64 = 0;
 // Caches (avoid rewriting unchanged node properties every frame).
 let cacheMode: i32 = -1;      // 0 = single, 1 = multi, 2 = hidden
 let cacheVisible: i32 = -1;   // single panel visibility
-let cacheArtCameo: u32 = 0;
-let cacheArtCameoVisible: i32 = -1;
+let cacheArt: u32 = 0;
 let cacheTitle: u32 = 0;
 let cacheCount: u32 = 0;
 let cacheSubtitle: u32 = 0;
@@ -179,13 +167,9 @@ function ensureBuffers(): void {
   bufUnits = heap.alloc(SLOT_COUNT * 8);
   slotsBase = heap.alloc(SLOT_COUNT * SLOT_NODES * 8);
   slotsCache = heap.alloc(SLOT_COUNT * 4 * 4);
-  typeCache = heap.alloc(<usize>TYPE_CACHE_SLOTS * TYPE_CACHE_ENTRY);
+  singleNodes = heap.alloc(SINGLE_NODES * 8);
   aggTypes = heap.alloc(SLOT_COUNT * 4);
   aggCounts = heap.alloc(SLOT_COUNT * 4);
-  singleNodes = heap.alloc(SINGLE_NODES * 8);
-  // "XXICON.SHP" is the generic cameo every installation has.
-  let fallback = "XXICON.SHP";
-  for (let i: i32 = 0; i < 10; i++) store<u8>(bufScratch + 40 + i, <u8>fallback.charCodeAt(i));
 }
 
 // ------------------------------------------------------------- Text builder
@@ -258,25 +242,16 @@ function setArtCached(node: i64, cacheVal: u32): u32 {
   return cacheVal;
 }
 
-/// Store an exact cameo filename (e.g. `GIICON.SHP`, `XXICON.SHP`) as the
-/// node's Art, sanitized and uppercased. No naming convention is assumed:
-/// the engine resolved the exact file the sidebar build bar loads.
-function setCameoFile(node: i64, cacheVal: u32, filePtr: usize, fileLen: i32): u32 {
-  let dst: usize = bufText + 256;
-  let wrote: i32 = 0;
-  for (let i: i32 = 0; i < fileLen; i++) {
-    let b = load<u8>(filePtr + i);
-    let ch = (b >= 97 && b <= 122) ? b - 32 : b;
-    let ok = (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) ||
-             ch == 95 || ch == 45 || ch == 46;
-    if (ok && wrote < 48) {
-      store<u8>(dst + wrote, ch);
-      wrote++;
-    }
-  }
-  if (wrote == 0) return cacheVal;
+/// Ask the engine for the sidebar build bar's exact portrait of `typePtr`.
+/// Writes `cameo:<TYPE>` into bufText and sets the node's Art if changed.
+function setTypeCameo(node: i64, cacheVal: u32, typePtr: usize, typeLen: i32): u32 {
   textLen = 0;
-  for (let i: i32 = 0; i < wrote; i++) emitByte(load<u8>(dst + i));
+  emitStr("cameo:");
+  for (let i: i32 = 0; i < typeLen; i++) {
+    let b = load<u8>(typePtr + i);
+    if (b >= 97 && b <= 122) b -= 32;
+    emitByte(b);
+  }
   return setArtCached(node, cacheVal);
 }
 
@@ -305,9 +280,7 @@ function setSlotVisible(slot: i32, visible: bool): void {
 /// node properties unconditionally (e.g. after the selection changes).
 function clearSlotCaches(): void {
   for (let i: i32 = 0; i < SLOT_COUNT * 4; i++) store<u32>(slotsCache + i * 4, 0);
-  for (let i: i32 = 0; i < TYPE_CACHE_SLOTS; i++) {
-    store<u32>(typeCache + <usize>i * TYPE_CACHE_ENTRY, 0);
-  }
+  cacheArt = 0;
 }
 
 /// Switch a shown grid between per-unit HP bars and per-type "xN" labels.
@@ -329,7 +302,6 @@ function setMode(mode: i32): void {
   client_set(nodeMultiCount, P_VISIBLE, mode == 1 ? 1 : 0);
   for (let i: i32 = 0; i < cacheMultiShown; i++) setSlotVisible(i, false);
   cacheMultiShown = 0;
-  cacheArtCameoVisible = -1;
   cacheMode = mode;
 }
 
@@ -364,8 +336,6 @@ function setArtLiteral(node: i64, name: string): void {
 function buildSinglePanel(): void {
   if (nodePanel != 0) return;
   // Semi-transparent grey plate with a 1px border, drawn at its native size.
-  // Creation order is paint order: background, then fallback cameo, then the
-  // resolved cameo on top (hidden when the engine declares no cameo).
   nodePanel = registerSingle(place(KIND_IMAGE, PANEL_X, PANEL_Y, PANEL_WIDTH, PANEL_HEIGHT, 0), 0);
   if (nodePanel == 0) {
     textLen = 0;
@@ -374,24 +344,15 @@ function buildSinglePanel(): void {
     return;
   }
   setArtLiteral(nodePanel, "panel_bg.png");
-  nodeArtFallback = registerSingle(place(KIND_IMAGE, 16, 104, 64, 52, 0), 1);
-  if (nodeArtFallback == 0) {
-    textLen = 0;
-    emitStr("selection-panel: cannot create portrait");
-    client_log(bufText, textLen);
-    return;
-  }
-  client_set_bytes(nodeArtFallback, P_ART, bufScratch + 40, 10);
-  nodeArtCameo = registerSingle(place(KIND_IMAGE, 16, 104, 64, 52, 0), 2);
-  client_set(nodeArtCameo, P_VISIBLE, 0);
+  nodeArt = registerSingle(place(KIND_IMAGE, 16, 104, 64, 52, 0), 1);
 
-  nodeTitle = registerSingle(place(KIND_TEXT, 82, 141, 120, 18, 0), 3);
-  nodeCount = registerSingle(place(KIND_TEXT, 204, 141, 58, 18, 0), 4);
-  nodeSubtitle = registerSingle(place(KIND_TEXT, 82, 123, 180, 18, 0), 5);
-  nodeStatsHp = registerSingle(place(KIND_TEXT, 82, 105, 180, 18, 0), 6);
-  nodeHpBar = registerSingle(place(KIND_BAR, 16, 92, 246, 8, 0), 7);
-  nodeStatsCombat = registerSingle(place(KIND_TEXT, 16, 70, 246, 20, 0), 8);
-  nodeStatsExtra = registerSingle(place(KIND_TEXT, 16, 50, 246, 20, 0), 9);
+  nodeTitle = registerSingle(place(KIND_TEXT, 82, 141, 120, 18, 0), 2);
+  nodeCount = registerSingle(place(KIND_TEXT, 204, 141, 58, 18, 0), 3);
+  nodeSubtitle = registerSingle(place(KIND_TEXT, 82, 123, 180, 18, 0), 4);
+  nodeStatsHp = registerSingle(place(KIND_TEXT, 82, 105, 180, 18, 0), 5);
+  nodeHpBar = registerSingle(place(KIND_BAR, 16, 92, 246, 8, 0), 6);
+  nodeStatsCombat = registerSingle(place(KIND_TEXT, 16, 70, 246, 20, 0), 7);
+  nodeStatsExtra = registerSingle(place(KIND_TEXT, 16, 50, 246, 20, 0), 8);
   setSingleVisible(false);
 }
 
@@ -418,7 +379,6 @@ function buildMultiPanel(): void {
     let img = place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0);
     store<i64>(base, img);
     if (img == 0) continue;
-    client_set_bytes(img, P_ART, bufScratch + 40, 10); // XXICON.SHP
     store<i64>(base + 8, place(KIND_BAR, barX, barY, SLOT_BAR_W, SLOT_BAR_H, 0));
     store<i64>(base + 16, place(KIND_TEXT, x + 3, y + 4, SLOT_BAR_W, 14, 0));
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
@@ -526,69 +486,6 @@ function rankName(rank: i64): string {
   return "新兵";
 }
 
-/// Turn a declared cameo id (`GIICON`, `GIICON.SHP`, `GOREP.SHP`, `AAA;BBB`)
-/// into the exact SHP filename the sidebar loads, written to bufTmp + STEM_OUT.
-/// The first alternative wins; `stem` gets `ICON.SHP` unless it already has an
-/// extension or ends with `ICON`.
-function normalizeCameoFile(srcPtr: usize, srcLen: i32): i32 {
-  let out: usize = bufTmp + STEM_OUT;
-  let wrote: i32 = 0;
-  let hasDot: bool = false;
-  for (let i: i32 = 0; i < srcLen; i++) {
-    let b = load<u8>(srcPtr + i);
-    if (b == 59) break; // ';' separates alternative cameos
-    let ch = (b >= 97 && b <= 122) ? b - 32 : b;
-    let ok = (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) ||
-             ch == 95 || ch == 45 || ch == 46;
-    if (!ok) continue;
-    if (ch == 46) hasDot = true;
-    if (wrote < 40) { store<u8>(out + wrote, ch); wrote++; }
-  }
-  if (wrote == 0) return 0;
-  let endsIcon = wrote >= 4 &&
-    load<u8>(out + wrote - 4) == 73 && load<u8>(out + wrote - 3) == 67 &&
-    load<u8>(out + wrote - 2) == 79 && load<u8>(out + wrote - 1) == 78;
-  if (!hasDot) {
-    if (!endsIcon) {
-      store<u8>(out + wrote, 73); store<u8>(out + wrote + 1, 67);
-      store<u8>(out + wrote + 2, 79); store<u8>(out + wrote + 3, 78);
-      wrote += 4;
-    }
-    store<u8>(out + wrote, 46); store<u8>(out + wrote + 1, 83);
-    store<u8>(out + wrote + 2, 72); store<u8>(out + wrote + 3, 80);
-    wrote += 4;
-  }
-  return wrote;
-}
-
-/// Resolve the cameo the sidebar build bar uses for `[TYPE]`.
-/// Primary path: the engine's authoritative `[<Type>] Cameo` (built from the
-/// parsed rules + artmd.ini, exactly like the sidebar). Fallback path: read
-/// `[<Type>] Image=` from the merged INI and retry `[<Image>] Cameo` there,
-/// covering any inherited/parsed object the primary path could not resolve.
-/// Writes the exact `<NAME>.SHP` into bufTmp + STEM_OUT; 0 = none (XXICON.SHP).
-function readCameoFile(typeLen: i32, keyBuf: usize): i32 {
-  if (typeLen <= 0) return 0;
-  writeKey(keyBuf, "Cameo", 5);
-  let n = rulesVal(bufTmp, typeLen, keyBuf, 5, bufTmp + 224, 24);
-  if (n > 0) return normalizeCameoFile(bufTmp + 224, n);
-
-  // Image= inheritance fallback (e.g. E1 -> Image=GI -> [GI] Cameo=GIICON).
-  writeKey(keyBuf, "Image", 5);
-  let imgLen = rulesVal(bufTmp, typeLen, keyBuf, 5, bufTmp + 208, 16);
-  if (imgLen > 0 && imgLen <= 16) {
-    let isNone = imgLen == 2 &&
-      load<u8>(bufTmp + 208) == 88 && load<u8>(bufTmp + 209) == 88; // "XX"
-    if (!isNone) {
-      writeKey(keyBuf, "Cameo", 5);
-      let cn = rulesVal(bufTmp + 208, imgLen, keyBuf, 5, bufTmp + 224, 24);
-      if (cn > 0) return normalizeCameoFile(bufTmp + 224, cn);
-      return normalizeCameoFile(bufTmp + 208, imgLen);
-    }
-  }
-  return 0;
-}
-
 function healthPercent(unit: i64): i32 {
   let hp = getProp(unit, P_HEALTH);
   let strength = getProp(unit, P_STRENGTH);
@@ -599,18 +496,25 @@ function healthPercent(unit: i64): i32 {
   return percent;
 }
 
+/// TechnoType ID of `unit`, written to `outPtr` (cap 64); returns its length.
+function typeNameOf(unit: i64, outPtr: usize): i32 {
+  let tyId = <i32>getProp(unit, P_TYPE);
+  store<i32>(bufScratch + 8, 0);
+  let len = 0;
+  if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, outPtr, 64, bufScratch + 8) == 0) {
+    len = load<i32>(bufScratch + 8);
+  }
+  return (len > 0 && len <= 64) ? len : 0;
+}
+
 // ------------------------------------------------------------ Single render
 function renderSingle(unit: i64, count: i32): void {
   let tyId = <i32>getProp(unit, P_TYPE);
-  store<i32>(bufScratch + 8, 0);
-  let typeLen = 0;
-  if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, bufTmp, 64, bufScratch + 8) == 0) {
-    typeLen = load<i32>(bufScratch + 8);
-  }
-  if (typeLen < 0 || typeLen > 64) typeLen = 0;
+  let typeLen = typeNameOf(unit, bufTmp);
 
   // UIName (CSF key such as "Name:APOC"); the engine resolves it via CSF
   // when we write it to a Text node's Label.
+  writeKey(bufScratch + 24, "UIName", 6);
   let uiLen = rulesVal(bufTmp, typeLen, bufScratch + 24, 6, bufTmp + 64, 96);
   let titlePtr = bufTmp;
   let titleLen = typeLen;
@@ -636,15 +540,7 @@ function renderSingle(unit: i64, count: i32): void {
   }
   cacheCount = setTextCached(nodeCount, cacheCount);
 
-  let fileLen = readCameoFile(typeLen, bufScratch + 24);
-  let wantCameo: i32 = fileLen > 0 ? 1 : 0;
-  if (fileLen > 0) {
-    cacheArtCameo = setCameoFile(nodeArtCameo, cacheArtCameo, bufTmp + STEM_OUT, fileLen);
-  }
-  if (cacheArtCameoVisible != wantCameo) {
-    client_set(nodeArtCameo, P_VISIBLE, <i64>wantCameo);
-    cacheArtCameoVisible = wantCameo;
-  }
+  cacheArt = setTypeCameo(nodeArt, cacheArt, bufTmp, typeLen);
 
   // Subtitle: category, rank, type ID.
   textLen = 0;
@@ -763,27 +659,6 @@ function renderSingle(unit: i64, count: i32): void {
   cacheExtra = setTextCached(nodeStatsExtra, cacheExtra);
 }
 
-/// Resolve the cameo filename for a TechnoType ID, caching it in typeCache.
-/// Writes the engine-resolved `<NAME>.SHP` (or "XXICON.SHP" when none) to
-/// `outPtr` and returns its length (at most STEM_CAP).
-function resolveTypeCameo(tyId: i32, outPtr: usize): i32 {
-  store<i32>(bufScratch + 8, 0);
-  let typeLen = 0;
-  if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, bufTmp, 64, bufScratch + 8) == 0) {
-    typeLen = load<i32>(bufScratch + 8);
-  }
-  if (typeLen < 0 || typeLen > 64) typeLen = 0;
-
-  let fileLen = readCameoFile(typeLen, bufScratch + 24);
-  let srcPtr: usize = fileLen > 0 ? bufTmp + STEM_OUT : bufScratch + 40;
-  let srcLen: i32 = fileLen > 0 ? fileLen : 10; // "XXICON.SHP"
-  if (srcLen > STEM_CAP) srcLen = STEM_CAP;
-  for (let i: i32 = 0; i < srcLen; i++) {
-    store<u8>(outPtr + i, load<u8>(srcPtr + i));
-  }
-  return srcLen;
-}
-
 // ----------------------------------------------------------- Multi render
 function renderMulti(count: i32): void {
   let shown = count < SLOT_COUNT ? count : SLOT_COUNT;
@@ -801,26 +676,13 @@ function renderMulti(count: i32): void {
 
   for (let i: i32 = 0; i < shown; i++) {
     let unit = load<i64>(bufUnits + i * 8);
-    let tyId = <i32>getProp(unit, P_TYPE);
-
-    let ce = typeCache + <usize>(tyId & (TYPE_CACHE_SLOTS - 1)) * TYPE_CACHE_ENTRY;
-    let hit = load<u32>(ce) == <u32>tyId;
-    let stemPtr: usize = ce + 8;
-    let stemLen: i32;
-    if (hit) {
-      stemLen = <i32>load<u32>(ce + 4);
-    } else {
-      stemLen = resolveTypeCameo(tyId, ce + 8);
-      store<u32>(ce, <u32>tyId);
-      store<u32>(ce + 4, <u32>stemLen);
-    }
-
+    let typeLen = typeNameOf(unit, bufTmp);
     let cacheOff = slotsCache + i * 16;
-    let cCameo = load<u32>(cacheOff + 8);
+    let cArt = load<u32>(cacheOff + 8);
     let cFill = <i32>load<u32>(cacheOff + 12);
 
-    let hCameo = setCameoFile(slotNode(i, 0), cCameo, stemPtr, stemLen);
-    if (hCameo != cCameo) { store<u32>(cacheOff + 8, hCameo); }
+    let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen);
+    if (hArt != cArt) store<u32>(cacheOff + 8, hArt);
 
     let percent = healthPercent(unit);
     if (cFill != percent && client_set(slotNode(i, 1), P_FILL, <i64>percent) == 0) {
@@ -882,21 +744,17 @@ function renderAggregate(count: i32): void {
 
   for (let i: i32 = 0; i < shown; i++) {
     let tyId = <i32>load<u32>(aggTypes + i * 4);
-    let ce = typeCache + <usize>(tyId & (TYPE_CACHE_SLOTS - 1)) * TYPE_CACHE_ENTRY;
-    let stemPtr: usize = ce + 8;
-    let stemLen: i32;
-    if (load<u32>(ce) == <u32>tyId) {
-      stemLen = <i32>load<u32>(ce + 4);
-    } else {
-      stemLen = resolveTypeCameo(tyId, ce + 8);
-      store<u32>(ce, <u32>tyId);
-      store<u32>(ce + 4, <u32>stemLen);
+    store<i32>(bufScratch + 8, 0);
+    let typeLen = 0;
+    if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, bufTmp, 64, bufScratch + 8) == 0) {
+      let n = load<i32>(bufScratch + 8);
+      if (n > 0 && n <= 64) typeLen = n;
     }
 
     let cacheOff = slotsCache + i * 16;
-    let cCameo = load<u32>(cacheOff + 8);
-    let hCameo = setCameoFile(slotNode(i, 0), cCameo, stemPtr, stemLen);
-    if (hCameo != cCameo) store<u32>(cacheOff + 8, hCameo);
+    let cArt = load<u32>(cacheOff + 8);
+    let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen);
+    if (hArt != cArt) store<u32>(cacheOff + 8, hArt);
 
     textLen = 0;
     emitByte(120); // 'x'

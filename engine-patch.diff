@@ -1,73 +1,167 @@
-diff --git a/src/render/sidebar_chrome_layout_art.rs b/src/render/sidebar_chrome_layout_art.rs
-index 92235fd..1f830ae 100644
---- a/src/render/sidebar_chrome_layout_art.rs
-+++ b/src/render/sidebar_chrome_layout_art.rs
-@@ -214,9 +214,23 @@ impl NamedPictures {
-         let palette = route.decode(SIDEBAR_PALETTE, |asset| {
-             decode_sidebar_palette(asset.bytes).ok()
-         });
-+        // Sidebar cameo SHPs (e.g. GIICON.SHP) are indexed against CAMEO.PAL,
-+        // not SIDEBAR.PAL. Client nodes that name a cameo draw with the same
-+        // palette as the build bar's cameo atlas.
-+        let cameo_palette = crate::render::sidebar_cameo_atlas::load_cameo_palette(
-+            asset_manager,
-+            "cameo.pal",
-+        );
-         let mut found = redraw;
-         for name in fresh {
--            let frames = match palette.as_ref() {
-+            let is_cameo = name.len() >= 8
-+                && name[name.len() - 8..].eq_ignore_ascii_case("ICON.SHP");
-+            let chosen = if is_cameo {
-+                cameo_palette.as_ref().or(palette.as_ref())
-+            } else {
-+                palette.as_ref()
-+            };
-+            let frames = match chosen {
-                 Some(palette) => render_named(route, palette, &name),
-                 None => [None, None],
-             };
-diff --git a/src/sim/ext_modules/client_reads.rs b/src/sim/ext_modules/client_reads.rs
-index 783b34e..37706e8 100644
---- a/src/sim/ext_modules/client_reads.rs
-+++ b/src/sim/ext_modules/client_reads.rs
-@@ -1070,6 +1070,39 @@ pub fn rules_get(
-     if dynamic_hidden {
-         return Ok((None, Status::Refused));
-     }
-+    // VERA extension: `[<TechnoType>] Cameo=` resolves from the exact same
-+    // parsed rules + art data the sidebar build bar uses (`sidebar_cameo_atlas`):
-+    // `rules.object(type).image` -> VERA/PCX cameo -> artmd.ini `Cameo=`.
-+    // Reading raw INI here would miss inherited/parsed `Image=` (e.g. E1's
-+    // `Image=GI`, whose cameo lives in `[GI]` of artmd.ini), so client modules
-+    // can now read every unit's cameo live with no baked per-unit table.
-+    if key.eq_ignore_ascii_case("Cameo") {
-+        let rules = &view.runtime.resources.rules;
-+        let rules_image = rules
-+            .object(section)
-+            .map_or(section, |obj| obj.image.as_str());
-+        if let [Some(file), _] = rules
-+            .art()
-+            .resolve_declared_cameo_pictures(section, rules_image)
-+        {
-+            return Ok((Some(file.to_owned()), Status::Ok));
-+        }
-+        if rules.ares()
-+            && let [Some(file), _] = rules
-+                .art()
-+                .resolve_declared_pcx_cameos(section, rules_image)
-+        {
-+            return Ok((Some(file.to_owned()), Status::Ok));
-+        }
-+        if let Some(cameo) = rules
-+            .art()
-+            .resolve_declared_cameo_id(section, rules_image)
-+        {
-+            // Return the exact file the sidebar loads, so the client module
-+            // need not assume any `ICON.SHP` naming convention.
-+            return Ok((Some(format!("{cameo}.SHP")), Status::Ok));
-+        }
-+    }
-     Ok((ini_section.raw_value(key).map(str::to_owned), Status::Ok))
+diff --git a/src/app/ui_modules/paint.rs b/src/app/ui_modules/paint.rs
+index 547f493..43d6b0a 100644
+--- a/src/app/ui_modules/paint.rs
++++ b/src/app/ui_modules/paint.rs
+@@ -260,6 +260,7 @@ pub(crate) fn build(
+                 &renderer.batch_renderer,
+                 assets,
+                 source,
++                rules,
+                 named,
+             ),
+             // The side's archives are not known yet: looked for once they
+diff --git a/src/render/sidebar_cameo_atlas.rs b/src/render/sidebar_cameo_atlas.rs
+index bcce580..d7863ec 100644
+--- a/src/render/sidebar_cameo_atlas.rs
++++ b/src/render/sidebar_cameo_atlas.rs
+@@ -116,7 +116,7 @@ enum CameoKind {
+     SuperWeapon,
  }
  
+-struct RenderedCameo {
++pub(crate) struct RenderedCameo {
+     type_id: String,
+     kind: CameoKind,
+     rgba: Vec<u8>,
+@@ -343,7 +343,7 @@ pub fn export_debug_palette_sheet(
+     }
+ }
+ 
+-fn render_cameo(
++pub(crate) fn render_cameo(
+     type_id: &str,
+     asset_manager: &AssetManager,
+     rules: &RuleSet,
+@@ -353,6 +353,34 @@ fn render_cameo(
+     render_object_cameo(type_id, rules_image, asset_manager, rules, palette)
+ }
+ 
++/// The exact picture the sidebar build bar draws for `type_id`, as one RGBA
++/// entry for a client UI node. Client modules name it `cameo:<TechnoType>` in
++/// `Art`, so they inherit the build bar's Image= inheritance, artmd.ini Cameo=,
++/// VERA/PCX cameos, palette and placeholder without guessing any file name.
++pub(crate) fn client_cameo_entry(
++    type_id: &str,
++    asset_manager: &AssetManager,
++    rules: &RuleSet,
++) -> Option<crate::render::sidebar_chrome::RenderedChromeEntry> {
++    if type_id.is_empty() {
++        return None;
++    }
++    // Same palette order as the sidebar build bar's cameo atlas.
++    let palette = [
++        "cameo.pal", "cameomd.pal", "mousepal.pal", "anim.pal",
++        "unittem.pal", "unit.pal", "temperat.pal",
++    ]
++    .into_iter()
++    .find_map(|name| load_cameo_palette(asset_manager, name))?;
++    let cameo = render_cameo(type_id, asset_manager, rules, &palette)?;
++    Some(crate::render::sidebar_chrome::RenderedChromeEntry {
++        rgba: cameo.rgba,
++        indices: vec![0u8; (cameo.width * cameo.height) as usize],
++        width: cameo.width,
++        height: cameo.height,
++    })
++}
++
+ fn render_object_cameo(
+     type_id: &str,
+     rules_image: &str,
+diff --git a/src/render/sidebar_chrome.rs b/src/render/sidebar_chrome.rs
+index 1a1471a..3d7ab77 100644
+--- a/src/render/sidebar_chrome.rs
++++ b/src/render/sidebar_chrome.rs
+@@ -1456,11 +1456,11 @@ pub(crate) fn art_accent<'a>(pictures: impl IntoIterator<Item = &'a [u8]>) -> Op
+     Some(mean.map(|c| c / strongest * 0.84))
+ }
+ 
+-struct RenderedChromeEntry {
+-    rgba: Vec<u8>,
+-    indices: Vec<u8>,
+-    width: u32,
+-    height: u32,
++pub(crate) struct RenderedChromeEntry {
++    pub(crate) rgba: Vec<u8>,
++    pub(crate) indices: Vec<u8>,
++    pub(crate) width: u32,
++    pub(crate) height: u32,
+ }
+ 
+ struct ExtraRenderedEntry {
+diff --git a/src/render/sidebar_chrome_layout_art.rs b/src/render/sidebar_chrome_layout_art.rs
+index 92235fd..42ab6a1 100644
+--- a/src/render/sidebar_chrome_layout_art.rs
++++ b/src/render/sidebar_chrome_layout_art.rs
+@@ -164,9 +164,10 @@ impl NamedPictures {
+         batch: &BatchRenderer,
+         asset_manager: &AssetManager,
+         source: PictureSource,
++        rules: Option<&crate::rules::ruleset::RuleSet>,
+         names: impl IntoIterator<Item = String>,
+     ) {
+-        let found = self.render(asset_manager, source, names);
++        let found = self.render(asset_manager, source, rules, names);
+         if !found {
+             return;
+         }
+@@ -181,6 +182,7 @@ impl NamedPictures {
+         &mut self,
+         asset_manager: &AssetManager,
+         source: PictureSource,
++        rules: Option<&crate::rules::ruleset::RuleSet>,
+         names: impl IntoIterator<Item = String>,
+     ) -> bool {
+         let mut names: Vec<String> = names.into_iter().collect();
+@@ -216,6 +218,26 @@ impl NamedPictures {
+         });
+         let mut found = redraw;
+         for name in fresh {
++            // `cameo:<TechnoType>` asks for the exact picture the sidebar
++            // build bar draws for that type (including its palette, Image=
++            // inheritance, artmd.ini Cameo= and placeholder). Client modules
++            // thus need no per-unit table and no file-name guesses.
++            if let Some((prefix, type_id)) = name.split_once(':')
++                && prefix.eq_ignore_ascii_case("cameo")
++            {
++                // Without rules the cameo cannot be resolved yet; leave the
++                // name uncached so the next frame asks again.
++                let Some(rules) = rules else { continue };
++                let Some(cameo) = crate::render::sidebar_cameo_atlas::client_cameo_entry(
++                    type_id, asset_manager, rules,
++                ) else {
++                    log::warn!("Art={name}: unknown cameo type; the node shows none");
++                    continue;
++                };
++                self.rendered.pictures.push((name, [Some(cameo), None]));
++                found = true;
++                continue;
++            }
+             let frames = match palette.as_ref() {
+                 Some(palette) => render_named(route, palette, &name),
+                 None => [None, None],
+@@ -343,8 +365,8 @@ mod tests {
+             ares: false,
+         };
+         // Nothing to find: no texture is made, the names stay unknown.
+-        assert!(!pictures.render(&assets, allied, ["x.shp".to_owned(), String::new()]));
+-        assert!(!pictures.render(&assets, allied, ["X.SHP".to_owned(), "y.pcx".to_owned()]));
++        assert!(!pictures.render(&assets, allied, None, ["x.shp".to_owned(), String::new()]));
++        assert!(!pictures.render(&assets, allied, None, ["X.SHP".to_owned(), "y.pcx".to_owned()]));
+         let names: Vec<_> = pictures
+             .rendered
+             .pictures
+@@ -352,12 +374,12 @@ mod tests {
+             .map(|(name, _)| name.as_str())
+             .collect();
+         assert_eq!(names, ["x.shp", "y.pcx"]);
+-        assert!(!pictures.render(&assets, allied, std::iter::empty()));
++        assert!(!pictures.render(&assets, allied, None, std::iter::empty()));
+         let soviet = PictureSource {
+             theme: SidebarTheme::Soviet,
+             ares: false,
+         };
+-        assert!(pictures.render(&assets, soviet, std::iter::empty()));
++        assert!(pictures.render(&assets, soviet, None, std::iter::empty()));
+         assert_eq!(pictures.rendered.pictures.len(), 2);
+     }
+ }

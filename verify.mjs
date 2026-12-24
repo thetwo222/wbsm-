@@ -1,4 +1,5 @@
-// Minimal host simulation for ui.wasm: checks visibility transitions.
+// Minimal host simulation for ui.wasm: checks visibility, cameo: naming and
+// the direct-render contract (no per-unit cameo table or INI lookups).
 import fs from "node:fs";
 
 const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
@@ -10,17 +11,6 @@ let selectionRefs = [];
 let currentType = "GAPOWR";
 const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
                           [48, "GI"], [49, "MTNK"], [50, "GIICON"]]);
-// Simulates the engine's artmd.ini + rules Image= resolution, which the
-// patched client_rules_get([<Type>], "Cameo") exposes as "<NAME>.SHP".
-const cameoByType = new Map([
-  ["GAPOWR", "POWERICON.SHP"], ["E1", null], ["GAPILL", "PILLICON"],
-  ["GI", "GIICON.SHP"], ["MTNK", "MTNKICON.SHP"], ["GAPILE", "BRRKICON.SHP"],
-  ["GAOREP", "GOREP.SHP"], ["YACNST", "YCONICON.SHP"], ["GACNST", null],
-  ["NAPOWR", "POWERICON.SHP"], ["GAWEAP", "WEAPICON.SHP"],
-  ["NATBNK", "TBNKICON.SHP"], ["GARADR", "RADRICON.SHP"],
-  ["NAPSYB", "PSYBICON.SHP"], ["APOC", "APOCICON.SHP"],
-]);
-let cameoQueries = 0;
 const typeByRef = new Map();
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
@@ -36,7 +26,6 @@ function putStr(mem, ptr, s) {
 }
 function putI32(mem, ptr, v) { new DataView(mem.buffer).setInt32(ptr, v, true); }
 function putI64(mem, ptr, v) { new DataView(mem.buffer).setBigInt64(ptr, BigInt(v), true); }
-function getI64(mem, ptr) { return Number(new DataView(mem.buffer).getBigInt64(ptr, true)); }
 
 const imports = {
   "vera:client@1.0": {
@@ -48,14 +37,10 @@ const imports = {
     client_rules_get(sec, secLen, key, keyLen, out, cap, lenOut) {
       const k = str(mem, key, keyLen);
       const secName = str(mem, sec, secLen);
-      let s = "";
-      if (k === "UIName") s = "Name:" + secName;
-      else if (k === "Image") s = secName === "E1" ? "GI" : "XX";
-      else if (k === "Cameo") {
-        cameoQueries++;
-        if (!cameoByType.has(secName)) return 1;
-        s = cameoByType.get(secName) ?? "";
-      } else return 1;
+      // The new module only asks for UIName (text title); cameo resolution
+      // happens entirely inside the engine via `Art=cameo:<TechnoType>`.
+      if (k !== "UIName") throw new Error(`unexpected rules_get([${secName}], ${k})`);
+      const s = "Name:" + secName;
       putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
     },
     client_get(ref, prop, out) {
@@ -70,7 +55,7 @@ const imports = {
     },
     client_set(ref, prop, value) {
       const id = Number(ref);
-      if (!nodes.has(id)) throw new Error(`client_set unknown node ${id} prop ${prop} val ${value}; known=${[...nodes.keys()]}`);
+      if (!nodes.has(id)) throw new Error(`client_set unknown node ${id} prop ${prop} val ${value}`);
       nodes.get(id).props.set(prop, value);
       return 0;
     },
@@ -117,18 +102,18 @@ function render(refs) {
   const qty = [...nodes.entries()]
     .filter(([, n]) => n.kind === 0 && isVis(n) && /^x\d+$/.test(n.props.get(P_LABEL) ?? ""))
     .map(([id, n]) => `${id}:${n.props.get(P_LABEL)}`);
-  console.log(`selection=${refs.length} visibleNodes=${visible.length} visible=[${visible.join(", ")}]`);
   const arts = [...nodes.values()]
-    .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith(".SHP") ? [n.props.get(P_ART)] : []));
+    .flatMap((n) => (n.props.get(P_ART)?.startsWith("cameo:") ? [n.props.get(P_ART)] : []));
   const bgs = [...nodes.values()]
-    .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith(".png") ? [n.props.get(P_ART)] : []));
-  console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] visible bars=[${fills.join(", ")}] qty=[${qty.join(", ")}]`);
+    .flatMap((n) => (n.props.get(P_ART)?.endsWith(".png") ? [n.props.get(P_ART)] : []));
   const slotArts = [...nodes.entries()]
-    .filter(([, n]) => isVis(n) && n.props.get(P_ART)?.endsWith(".SHP"))
+    .filter(([, n]) => isVis(n) && n.props.get(P_ART)?.startsWith("cameo:"))
     .map(([id, n]) => `${id}:${n.props.get(P_ART)}`);
-  console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] cameoQueries=${cameoQueries} logs=[${log.join(" | ")}]`);
+  console.log(`selection=${refs.length} visibleNodes=${visible.length}`);
+  console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] visible bars=[${fills.join(", ")}] qty=[${qty.join(", ")}]`);
+  console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] logs=[${log.join(" | ")}]`);
   log.length = 0;
-  cameoQueries = 0;
+  if (refs.length === 0 && visible.length !== 0) throw new Error("UI not hidden when no selection");
 }
 
 render([]);
