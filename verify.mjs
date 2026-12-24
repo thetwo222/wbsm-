@@ -7,7 +7,9 @@ const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
 const P_RANK = 14, P_EXPERIENCE = 15, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
 const P_TRANSPORT_SPACE_LEFT = 20;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
-const P_VISIBLE = 156, P_FILL = 163, P_TINT = 166, P_ART = 152, P_LABEL = 151;
+const P_VISIBLE = 156, P_CLICKABLE = 158, P_FILL = 163, P_TINT = 166;
+const P_ART = 152, P_LABEL = 151;
+const ACTION_SELECT = 5;
 const HP_TINT = 0x3CE63C, XP_TINT = 0xFFD038;
 const PIP_EMPTY_TINT = 0x3A4650;
 const PIP_GREEN = 0x4CE04C, PIP_YELLOW = 0xFFE04A, PIP_WHITE = 0xF2F4EE;
@@ -30,6 +32,7 @@ const cargoByTransport = new Map(); // transport ref -> [passenger refs]
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
 const log = [];
+const actions = [];
 let expectPips = null;
 const ARMOR_NAMES = ["none", "flak", "plate", "light", "medium", "heavy",
                      "wood", "steel", "concrete", "special_1", "special_2"];
@@ -102,14 +105,19 @@ const imports = {
       const after = Number(view.getBigInt64(query + 48, true));
       const clauses = view.getInt32(query + 56, true);
       let cargo = null;
+      let typeFilter = null;
       for (let c = 0; c < clauses; c++) {
         const off = query + 64 + c * 16;
-        if (view.getInt32(off + 4, true) === P_TRANSPORT) {
+        const prop = view.getInt32(off + 4, true);
+        if (prop === P_TRANSPORT) {
           cargo = cargoByTransport.get(Number(view.getBigInt64(off + 8, true))) ?? [];
-          break;
+        } else if (prop === P_TYPE) {
+          typeFilter = Number(view.getBigInt64(off + 8, true));
         }
       }
-      const list = cargo ?? selectionRefs;
+      const list = cargo ?? (typeFilter === null
+        ? selectionRefs
+        : selectionRefs.filter((r) => (typeByRef.get(Number(r)) ?? 45) === typeFilter));
       const slice = list.slice(after, after + cap);
       for (let i = 0; i < slice.length; i++) putI64(mem, out + i * 8, slice[i]);
       putI32(mem, res, slice.length);
@@ -126,6 +134,18 @@ const imports = {
       }
       nodes.set(id, { kind, props: p });
       putI64(mem, out, id);
+      return 0;
+    },
+    client_action(kind, target, params, len) {
+      if (len !== 72) throw new Error(`bad ActionParams len ${len}`);
+      const view = new DataView(mem.buffer);
+      const extra = view.getInt32(params + 64, true);
+      const extraLen = view.getInt32(params + 68, true);
+      const handles = [];
+      for (let off = 0; off + 8 <= extraLen; off += 8) {
+        handles.push(Number(view.getBigInt64(extra + off, true)));
+      }
+      actions.push({ kind, target, value: Number(view.getBigInt64(params + 16, true)), handles, extraLen });
       return 0;
     },
   },
@@ -308,10 +328,67 @@ render(transports);                                      // cargo unloaded: pips
 expectPips = null;
 
 console.log("== no test-spawn button / message hook ==");
-if (bytes.includes(Buffer.from("vera.delivery")))
-  throw new Error("unexpected vera.delivery custom section");
-if ("client_on_events" in inst.exports)
-  throw new Error("unexpected client_on_events export");
+const wasmText = bytes.toString("latin1");
+if (wasmText.includes("client_send_message") || wasmText.includes("client_send_order"))
+  throw new Error("unexpected message/order import");
 if ([...nodes.values()].some((n) => n.kind === 1))
   throw new Error("unexpected button node");
+if (!("client_on_events" in inst.exports))
+  throw new Error("missing client_on_events export");
+const delivery = bytes.indexOf(Buffer.from("vera.delivery"));
+if (delivery < 0) throw new Error("missing vera.delivery custom section");
+const dbody = bytes.subarray(delivery + "vera.delivery".length);
+const dview = new DataView(dbody.buffer, dbody.byteOffset);
+if (dbody[0] !== 1 || dview.getUint32(1, true) !== 4096 || dview.getUint32(5, true) !== 288)
+  throw new Error("bad vera.delivery payload");
+console.log("vera.delivery OK");
+
+console.log("== click-to-select on multi cameos ==");
+const clickable = [...nodes.entries()]
+  .filter(([, n]) => Number(n.props.get(P_CLICKABLE)) === 1);
+if (clickable.length !== 18)
+  throw new Error(`expected 18 clickable cameo slots, got ${clickable.length}`);
+const slotNodes = clickable.map(([id]) => id);
+function sendClick(node) {
+  const ptr = 4096;
+  const rec = new DataView(mem.buffer, ptr, 32);
+  rec.setInt32(0, 0, true);       // CLICK
+  rec.setInt32(4, 0, true);       // source
+  rec.setBigInt64(8, BigInt(node), true);
+  rec.setInt32(16, -1, true);     // id
+  rec.setInt32(20, -1, true);     // value
+  rec.setInt32(24, 0, true);
+  rec.setInt32(28, 0, true);
+  inst.exports.client_on_events(ptr, 1);
+}
+
+// Multi (few): clicking the 3rd cameo selects exactly that unit.
+const few = makeRefs([45, 46, 47, 48]);
+render(few);
+actions.length = 0;
+sendClick(slotNodes[2]);
+if (actions.length !== 1 || actions[0].kind !== ACTION_SELECT || actions[0].value !== 0
+    || actions[0].handles.length !== 1 || actions[0].handles[0] !== few[2])
+  throw new Error(`multi click select wrong: ${JSON.stringify(actions)}`);
+actions.length = 0;
+sendClick(slotNodes[10]); // hidden slot
+if (actions.length !== 0) throw new Error("hidden slot click produced a selection");
+
+// Aggregate (>18): clicking a cameo selects all selected units of that type.
+const many = makeRefs([...Array(10).fill(45), ...Array(15).fill(46)]);
+render(many);
+actions.length = 0;
+sendClick(slotNodes[0]);
+const want = many.filter((r) => typeByRef.get(Number(r)) === 45);
+if (actions.length !== 1 || actions[0].kind !== ACTION_SELECT
+    || actions[0].handles.length !== want.length
+    || actions[0].handles.some((h, i) => h !== want[i]))
+  throw new Error(`aggregate click select wrong: ${JSON.stringify(actions)}`);
+
+// Single mode: hidden cameos do not react.
+render([5000]);
+actions.length = 0;
+sendClick(slotNodes[0]);
+if (actions.length !== 0) throw new Error("single mode click produced a selection");
+console.log("click-to-select OK");
 console.log("panel-only ui.wasm OK");

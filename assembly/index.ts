@@ -36,6 +36,9 @@ declare function client_find(query: usize, len: i32, out: usize, cap: i32, res: 
 @external("vera:client@1.0", "client_node_create")
 declare function client_node_create(kind: i32, parent: i64, props: usize, len: i32, out: usize): i32;
 
+@external("vera:client@1.0", "client_action")
+declare function client_action(kind: i32, target: i64, params: usize, len: i32): i32;
+
 // ------------------------------------------------------------------- Consts
 const HOLD_BOTTOM_LEFT: i64 = 6;
 
@@ -74,6 +77,7 @@ const P_WIDTH: i32 = 153;
 const P_HEIGHT: i32 = 93;
 const P_HOLD: i32 = 154;
 const P_VISIBLE: i32 = 156;
+const P_CLICKABLE: i32 = 158;
 const P_FILL: i32 = 163;
 const P_TINT: i32 = 166;
 const P_BACKDROP: i32 = 229;
@@ -88,6 +92,11 @@ const COL_LABEL: i64 = 0xA6B2BD;
 const COL_VALUE: i64 = 0xF2F4EE;
 const COL_ARMOR: i64 = 0x86D8FF;
 const COL_RANK: i64 = 0xFFD038;
+
+// Click-to-select on the multi-unit cameos (the local SELECT client action).
+const EV_CLICK: i32 = 0;
+const ACTION_SELECT: i32 = 5;
+const MAX_SELECT_HANDLES: i32 = 1024;
 
 const KIND_TYPE: i64 = 1 << 48;
 const NAME_KIND_TECHNO_TYPE: i32 = 0;
@@ -156,12 +165,15 @@ const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
 // Allocated once in client_init so the module has no Wasm start section.
 let bufText: usize = 0;     // 512 bytes: text / art-name builder
 let bufTmp: usize = 0;      // 256 bytes: [0..64) type ID, [64..160) UIName
-let bufQuery: usize = 0;    // 80 bytes: Query + 1 Clause
+let bufQuery: usize = 0;    // 96 bytes: Query + up to 2 Clauses
 let bufOut: usize = 0;      // 528 bytes: 64 find results + FindResult
 let bufProps: usize = 0;    // 80 bytes: 5 PropValues
 let bufScratch: usize = 0;  // 64 bytes: scalar out / len_out / rules key
 let bufDigits: usize = 0;   // 24 bytes: decimal conversion scratch
+let bufAction: usize = 0;   // 72 bytes: ActionParams
+let bufHandles: usize = 0;  // MAX_SELECT_HANDLES * 8 bytes: handles for SELECT
 let bufUnits: usize = 0;    // SLOT_COUNT * 8 bytes: selected unit refs
+let slotRefs: usize = 0;    // SLOT_COUNT * 8 bytes: unit ref in each multi slot
 let slotsBase: usize = 0;   // SLOT_COUNT * SLOT_NODES * 8 bytes: slot node handles
 let slotsCache: usize = 0;  // SLOT_COUNT * SLOT_CACHE_STRIDE bytes: art / fill / qty / badge hashes
 let singleNodes: usize = 0; // SINGLE_NODES * 8 bytes
@@ -215,12 +227,15 @@ function ensureBuffers(): void {
   if (bufText != 0) return;
   bufText = heap.alloc(512);
   bufTmp = heap.alloc(256);
-  bufQuery = heap.alloc(80);
+  bufQuery = heap.alloc(96);
   bufOut = heap.alloc(528);
   bufProps = heap.alloc(80);
   bufScratch = heap.alloc(64);
   bufDigits = heap.alloc(24);
+  bufAction = heap.alloc(72);
+  bufHandles = heap.alloc(MAX_SELECT_HANDLES * 8);
   bufUnits = heap.alloc(SLOT_COUNT * 8);
+  slotRefs = heap.alloc(SLOT_COUNT * 8);
   slotsBase = heap.alloc(SLOT_COUNT * SLOT_NODES * 8);
   slotsCache = heap.alloc(SLOT_COUNT * SLOT_CACHE_STRIDE);
   singleNodes = heap.alloc(SINGLE_NODES * 8);
@@ -434,10 +449,15 @@ function clearSlotCaches(): void {
 }
 
 /// Switch a shown grid between per-unit HP bars and per-type "xN" labels.
+function clearSlotRefs(): void {
+  for (let i: i32 = 0; i < SLOT_COUNT * 8; i++) store<u8>(slotRefs + i, 0);
+}
+
 function setAggregate(agg: bool): void {
   if (cacheAggregate == agg) return;
   cacheAggregate = agg;
   clearSlotCaches();
+  clearSlotRefs();
   for (let i: i32 = 0; i < cacheMultiShown; i++) {
     client_set(slotNode(i, 1), P_VISIBLE, agg ? 0 : 1);
     client_set(slotNode(i, 2), P_VISIBLE, agg ? 1 : 0);
@@ -455,6 +475,7 @@ function setMode(mode: i32): void {
   client_set(nodeMultiCount, P_VISIBLE, mode == 1 ? 1 : 0);
   for (let i: i32 = 0; i < cacheMultiShown; i++) setSlotVisible(i, false);
   cacheMultiShown = 0;
+  clearSlotRefs();
   cacheMode = mode;
 }
 
@@ -551,6 +572,9 @@ function buildMultiPanel(): void {
     let img = place(KIND_IMAGE, x + 2, y + SLOT_ART_Y_OFF, SLOT_ART_W, SLOT_ART_H, 0);
     store<i64>(base, img);
     if (img == 0) continue;
+    // Clicking a multi-unit cameo selects that unit (or that type in aggregate
+    // mode). Hidden slots are skipped by the engine's hit test.
+    client_set(img, P_CLICKABLE, 1);
     let hp = place(KIND_BAR, x + 2, y + SLOT_BAR_Y_OFF, SLOT_BAR_W, SLOT_BAR_H, 0);
     client_set(hp, P_TINT, HP_TINT);
     store<i64>(base + 8, hp);
@@ -1080,6 +1104,7 @@ function renderMulti(count: i32): void {
 
   for (let i: i32 = 0; i < shown; i++) {
     let unit = load<i64>(bufUnits + i * 8);
+    store<i64>(slotRefs + i * 8, unit);
     let typeLen = typeNameOf(unit, bufTmp);
     let cacheOff = slotsCache + i * SLOT_CACHE_STRIDE;
     let cArt = load<u32>(cacheOff);
@@ -1190,6 +1215,53 @@ function renderAggregate(count: i32): void {
   }
 }
 
+// -------------------------------------------------------------- Click input
+function findSlotOfNode(node: i64): i32 {
+  for (let i: i32 = 0; i < SLOT_COUNT; i++) {
+    if (slotNode(i, 0) == node) return i;
+  }
+  return -1;
+}
+
+/// `client_action(SELECT)` with the handle list at `refs`: replaces the
+/// selection through the game's own selection snapshot command.
+function emitSelect(refs: usize, n: i32): void {
+  if (n <= 0) return;
+  for (let i: i32 = 0; i < 72; i++) store<u8>(bufAction + i, 0);
+  store<i32>(bufAction + 64, <i32>refs);   // ActionParams.extra
+  store<i32>(bufAction + 68, n * 8);       // ActionParams.extra_len
+  client_action(ACTION_SELECT, 0, bufAction, 72);
+}
+
+/// Select every visible selected object of TechnoType `tyId` (the aggregate
+/// cameo's type), with a two-clause query so no unselected object is picked.
+function selectAggregateType(tyId: i32): void {
+  let q = bufQuery;
+  initFindQuery();
+  store<i32>(q + 56, 2);          // clause_count = 2
+  store<u8>(q + 80, 0);           // subject = Property
+  store<u8>(q + 81, 0);           // op = Eq
+  store<u8>(q + 82, 0);           // scope
+  store<u8>(q + 83, 0);           // reserved
+  store<i32>(q + 84, P_TYPE);
+  store<i64>(q + 88, <i64>tyId);
+  let n: i32 = 0;
+  let after: i64 = 0;
+  while (n < MAX_SELECT_HANDLES) {
+    store<i64>(q + 48, after);
+    if (client_find(q, 96, bufOut, 64, bufOut + 512) != 0) break;
+    let got = load<i32>(bufOut + 512);
+    let next = load<i64>(bufOut + 520);
+    for (let i: i32 = 0; i < got && n < MAX_SELECT_HANDLES; i++) {
+      store<i64>(bufHandles + n * 8, load<i64>(bufOut + i * 8));
+      n++;
+    }
+    if (next == 0) break;
+    after = next;
+  }
+  emitSelect(bufHandles, n);
+}
+
 // ---------------------------------------------------------------- Callbacks
 export function client_init(): void {
   ensureBuffers();
@@ -1199,6 +1271,26 @@ export function client_on_start(): void {
   ensureBuffers();
   buildSinglePanel();
   buildMultiPanel();
+}
+
+export function client_on_events(ptr: usize, count: i32): void {
+  ensureBuffers();
+  for (let i: i32 = 0; i < count; i++) {
+    let rec = ptr + <usize>i * 32;
+    if (load<i32>(rec) != EV_CLICK) continue;
+    if (load<i32>(rec + 20) != -1) continue; // list-row value; we have no lists
+    let slot = findSlotOfNode(load<i64>(rec + 8));
+    if (slot < 0 || cacheMode != 1) continue;
+    if (cacheAggregate) {
+      selectAggregateType(<i32>load<u32>(aggTypes + slot * 4));
+    } else {
+      let unit = load<i64>(slotRefs + slot * 8);
+      if (unit != 0) {
+        store<i64>(bufHandles, unit);
+        emitSelect(bufHandles, 1);
+      }
+    }
+  }
 }
 
 export function client_on_render(dt: f32, alpha: f32): void {
