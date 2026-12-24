@@ -91,14 +91,16 @@ const PANEL_HEIGHT: i64 = 124;
 // Multi-selection grid: 6 columns x 3 rows inside the shared 260x124 frame.
 // One cameo + one HP bar per unit, or one cameo + "xN" per type when full.
 const GRID_X: i64 = PANEL_X + 7;
-const GRID_Y: i64 = PANEL_Y + 4;
+const GRID_Y: i64 = PANEL_Y + 2;
 const MULTI_COLS: i32 = 6;
 const MULTI_ROWS: i32 = 3;
 const SLOT_COUNT: i32 = MULTI_COLS * MULTI_ROWS;
 const SLOT_W: i64 = 41;
-const SLOT_H: i64 = 31;
+const SLOT_H: i64 = 32;
+// Near the sidebar cameo's own 60x48 (5:4) proportion so aspect-preserving
+// scaling wastes almost no space and never squashes the portrait.
 const SLOT_ART_W: i64 = 36;
-const SLOT_ART_H: i64 = 22;
+const SLOT_ART_H: i64 = 24;
 const SLOT_BAR_W: i64 = 36;
 const SLOT_BAR_H: i64 = 3;
 const SLOT_NODES: i32 = 3; // cameo image, HP bar, qty text
@@ -406,7 +408,7 @@ function buildMultiPanel(): void {
   if (nodeMultiPanel == 0) return;
   setArtLiteral(nodeMultiPanel, "panel_bg.png");
   // Count label right-aligned with the single panel's count label, above the grid.
-  nodeMultiCount = place(KIND_TEXT, PANEL_X + 186, PANEL_Y + 100, 66, 18, 0);
+  nodeMultiCount = place(KIND_TEXT, PANEL_X + 186, PANEL_Y + 104, 66, 18, 0);
   client_set(nodeMultiPanel, P_VISIBLE, 0);
   client_set(nodeMultiCount, P_VISIBLE, 0);
 

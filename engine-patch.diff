@@ -11,7 +11,7 @@ index 547f493..43d6b0a 100644
              ),
              // The side's archives are not known yet: looked for once they
 diff --git a/src/render/sidebar_cameo_atlas.rs b/src/render/sidebar_cameo_atlas.rs
-index bcce580..abe70f3 100644
+index bcce580..8a05645 100644
 --- a/src/render/sidebar_cameo_atlas.rs
 +++ b/src/render/sidebar_cameo_atlas.rs
 @@ -116,7 +116,7 @@ enum CameoKind {
@@ -32,7 +32,7 @@ index bcce580..abe70f3 100644
      type_id: &str,
      asset_manager: &AssetManager,
      rules: &RuleSet,
-@@ -353,6 +353,60 @@ fn render_cameo(
+@@ -353,6 +353,72 @@ fn render_cameo(
      render_object_cameo(type_id, rules_image, asset_manager, rules, palette)
  }
  
@@ -40,9 +40,11 @@ index bcce580..abe70f3 100644
 +/// entry for a client UI node. Client modules name it `cameo:<TechnoType>` in
 +/// `Art`, so they inherit the build bar's Image= inheritance, artmd.ini Cameo=,
 +/// VERA/PCX cameos, palette and placeholder without guessing any file name.
-+/// `size` optionally scales the RGBA to the client node's own dimensions
++/// `size` optionally fits the RGBA into the client node's own dimensions
 +/// (`cameo:<Type>@<W>x<H>`), as client image nodes otherwise draw at the
-+/// picture's native pixel size instead of their Width/Height.
++/// picture's native pixel size instead of their Width/Height. The aspect ratio
++/// is preserved: the cameo is scaled uniformly to fit inside the box and
++/// centered on transparent padding, never squashed into a rectangle.
 +pub(crate) fn client_cameo_entry(
 +    type_id: &str,
 +    size: Option<(u32, u32)>,
@@ -61,8 +63,8 @@ index bcce580..abe70f3 100644
 +    .find_map(|name| load_cameo_palette(asset_manager, name))?;
 +    let cameo = render_cameo(type_id, asset_manager, rules, &palette)?;
 +    let (rgba, width, height) = match size {
-+        Some((w, h)) if w > 0 && h > 0 && (w, h) != (cameo.width, cameo.height) => {
-+            let scaled = resize_rgba_nearest(&cameo.rgba, cameo.width, cameo.height, w, h);
++        Some((w, h)) if w > 0 && h > 0 => {
++            let scaled = resize_rgba_contain(&cameo.rgba, cameo.width, cameo.height, w, h);
 +            (scaled, w, h)
 +        }
 +        _ => (cameo.rgba, cameo.width, cameo.height),
@@ -75,15 +77,25 @@ index bcce580..abe70f3 100644
 +    })
 +}
 +
-+/// Nearest-neighbour RGBA resize, keeping the pixel-art edges crisp.
-+fn resize_rgba_nearest(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
++/// Aspect-preserving nearest-neighbour fit into a `(dw, dh)` box, centered on
++/// transparent padding. Keeps pixel-art edges crisp and never distorts a cameo.
++fn resize_rgba_contain(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 +    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
-+    for y in 0..dh {
-+        let sy = (y * sh / dh).min(sh - 1);
-+        for x in 0..dw {
-+            let sx = (x * sw / dw).min(sw - 1);
++    if sw == 0 || sh == 0 {
++        return out;
++    }
++    // Uniform scale that fits entirely inside the target box.
++    let scale = (dw as f32 / sw as f32).min(dh as f32 / sh as f32);
++    let nw = ((sw as f32 * scale).round() as u32).clamp(1, dw);
++    let nh = ((sh as f32 * scale).round() as u32).clamp(1, dh);
++    let ox = (dw - nw) / 2;
++    let oy = (dh - nh) / 2;
++    for y in 0..nh {
++        let sy = (y * sh / nh).min(sh - 1);
++        for x in 0..nw {
++            let sx = (x * sw / nw).min(sw - 1);
 +            let src = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
-+            let dst = ((y as usize) * (dw as usize) + (x as usize)) * 4;
++            let dst = (((oy + y) as usize) * (dw as usize) + (ox + x) as usize) * 4;
 +            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
 +        }
 +    }
