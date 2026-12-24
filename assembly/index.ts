@@ -36,19 +36,12 @@ declare function client_find(query: usize, len: i32, out: usize, cap: i32, res: 
 @external("vera:client@1.0", "client_node_create")
 declare function client_node_create(kind: i32, parent: i64, props: usize, len: i32, out: usize): i32;
 
-@external("vera:client@1.0", "client_send_message")
-declare function client_send_message(ptr: usize, len: i32): i32;
-
 // ------------------------------------------------------------------- Consts
 const HOLD_BOTTOM_LEFT: i64 = 6;
 
 const KIND_TEXT: i32 = 0;
-const KIND_BUTTON: i32 = 1;
 const KIND_IMAGE: i32 = 6;
 const KIND_BAR: i32 = 7;
-
-const EV_CLICK: i32 = 0;
-const EV_MAP_CLICK: i32 = 4;
 
 // Property IDs (appendix 7 of the VERA20K Wasm API).
 const P_TYPE: i32 = 0;
@@ -152,11 +145,6 @@ let aggTypes: usize = 0;    // SLOT_COUNT * 4 bytes: distinct TechnoType IDs in 
 let aggCounts: usize = 0;   // SLOT_COUNT * 4 bytes: unit counts per distinct type
 
 let textLen: i32 = 0;
-
-// Top-left test-spawn button (talks to this mod's rules.wasm).
-let nodeTestButton: i64 = 0;
-let nodeTestHint: i64 = 0;
-let testArmed: bool = false;
 
 // Single-unit panel nodes.
 let nodePanel: i64 = 0;
@@ -1012,53 +1000,6 @@ function renderAggregate(count: i32): void {
   }
 }
 
-// ------------------------------------------------------------ Test button
-// Top-left button for the mod's own test-spawn hook. The button and map
-// selection live in ui.wasm; the 32 unit specs and the TestSpawn action live
-// in rules.wasm, so deleting both removes the feature cleanly.
-function testPlace(kind: i32, x: i64, y: i64, w: i64, h: i64): i64 {
-  let p = bufProps;
-  store<i32>(p, P_HOLD); store<i32>(p + 4, 0); store<i64>(p + 8, 0); // TopLeft
-  store<i32>(p + 16, P_X); store<i32>(p + 20, 0); store<i64>(p + 24, x);
-  store<i32>(p + 32, P_Y); store<i32>(p + 36, 0); store<i64>(p + 40, y);
-  store<i32>(p + 48, P_WIDTH); store<i32>(p + 52, 0); store<i64>(p + 56, w);
-  store<i32>(p + 64, P_HEIGHT); store<i32>(p + 68, 0); store<i64>(p + 72, h);
-  store<i64>(bufOut, 0);
-  if (client_node_create(kind, 0, p, 80, bufOut) != 0) return 0;
-  return load<i64>(bufOut);
-}
-
-function testLabel(node: i64, s: string): void {
-  textLen = 0;
-  emitStr(s);
-  client_set_bytes(node, P_LABEL, bufText, textLen);
-}
-
-function refreshTestUi(): void {
-  testLabel(nodeTestButton, testArmed ? "\u53d6\u6d88\u9009\u70b9" : "\u6d4b\u8bd5\uff1a\u53ec\u5524\u5355\u4f4d");
-  testLabel(nodeTestHint, testArmed ? "\u5de6\u952e\u70b9\u5730\u56fe\u9009\u62e9\u53ec\u5524\u4f4d\u7f6e" : "");
-}
-
-function buildTestButton(): void {
-  if (nodeTestButton != 0) return;
-  nodeTestButton = testPlace(KIND_BUTTON, 6, 6, 132, 22);
-  nodeTestHint = testPlace(KIND_TEXT, 6, 30, 240, 16);
-  if (nodeTestButton == 0) return;
-  refreshTestUi();
-}
-
-function sendTestSpawn(cellRef: i64): void {
-  // `~VTS1` + u16 x + u16 y, matching rules.wasm's on_message.
-  store<u8>(bufScratch, 0x7E);
-  store<u8>(bufScratch + 1, 0x56);
-  store<u8>(bufScratch + 2, 0x54);
-  store<u8>(bufScratch + 3, 0x53);
-  store<u8>(bufScratch + 4, 0x31);
-  store<u16>(bufScratch + 5, <u16>((cellRef >> 16) & 0xFFFF));
-  store<u16>(bufScratch + 7, <u16>(cellRef & 0xFFFF));
-  client_send_message(bufScratch, 9);
-}
-
 // ---------------------------------------------------------------- Callbacks
 export function client_init(): void {
   ensureBuffers();
@@ -1068,33 +1009,9 @@ export function client_on_start(): void {
   ensureBuffers();
   buildSinglePanel();
   buildMultiPanel();
-  buildTestButton();
-}
-
-export function client_on_events(ptr: usize, count: i32): void {
-  ensureBuffers();
-  buildTestButton();
-  for (let i: i32 = 0; i < count; i++) {
-    let rec = ptr + <usize>i * 32;
-    let kind = load<i32>(rec);
-    let reference = load<i64>(rec + 8);
-    let value = load<i32>(rec + 20);
-    if (kind == EV_CLICK && reference == nodeTestButton && value == 0) {
-      testArmed = !testArmed;
-      refreshTestUi();
-    } else if (kind == EV_MAP_CLICK && testArmed && value == 0 && (reference >> 48) == 2) {
-      testArmed = false;
-      refreshTestUi();
-      sendTestSpawn(reference);
-    }
-  }
 }
 
 export function client_on_render(dt: f32, alpha: f32): void {
-  ensureBuffers();
-  buildSinglePanel();
-  buildMultiPanel();
-  buildTestButton();
   ensureBuffers();
   buildSinglePanel();
   buildMultiPanel();

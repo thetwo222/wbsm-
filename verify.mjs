@@ -22,7 +22,6 @@ const cargoByTransport = new Map(); // transport ref -> [passenger refs]
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
 const log = [];
-const messages = [];
 const ARMOR_NAMES = ["none", "flak", "plate", "light", "medium", "heavy",
                      "wood", "steel", "concrete", "special_1", "special_2"];
 
@@ -110,10 +109,6 @@ const imports = {
       }
       nodes.set(id, { kind, props: p });
       putI64(mem, out, id);
-      return 0;
-    },
-    client_send_message(ptr, len) {
-      messages.push(Buffer.from(mem.buffer, ptr, len).toString("hex"));
       return 0;
     },
   },
@@ -252,37 +247,11 @@ rankByRef.set(5000, 2);
 expByRef.set(5000, 180);
 render([5000]);
 
-console.log("== test-spawn button to rules.wasm ==");
-const delivery = bytes.indexOf(Buffer.from("vera.delivery"));
-if (delivery < 0) throw new Error("missing vera.delivery custom section");
-const dbody = bytes.subarray(delivery + "vera.delivery".length);
-const dview = new DataView(dbody.buffer, dbody.byteOffset);
-if (dbody[0] !== 1 || dview.getUint32(1, true) !== 4096 || dview.getUint32(5, true) !== 288)
-  throw new Error("bad vera.delivery payload");
-const button = [...nodes.entries()].find(([, n]) => n.kind === 1);
-if (!button) throw new Error("no test button node");
-const buttonId = button[0];
-function sendEvent(kind, reference, value = 0) {
-  const ptr = 4096;
-  const rec = new DataView(mem.buffer, ptr, 32);
-  rec.setInt32(0, kind, true);
-  rec.setInt32(4, 0, true);
-  rec.setBigInt64(8, BigInt(reference), true);
-  rec.setInt32(16, -1, true);
-  rec.setInt32(20, value, true);
-  rec.setInt32(24, 0, true);
-  rec.setInt32(28, 0, true);
-  inst.exports.client_on_events(ptr, 1);
-}
-sendEvent(0, buttonId);
-if (![...nodes.values()].some((n) => n.props.get(P_LABEL) === "取消选点"))
-  throw new Error("button did not arm");
-const cellRef = (2n << 48n) | (5n << 16n) | 9n;
-sendEvent(4, cellRef);
-if (messages.length !== 1 || messages[0] !== "7e5654533105000900")
-  throw new Error(`bad test-spawn message: ${messages}`);
-if (![...nodes.values()].some((n) => n.props.get(P_LABEL) === "测试：召唤单位"))
-  throw new Error("button did not disarm");
-sendEvent(4, cellRef);
-if (messages.length !== 1) throw new Error("spawned while disarmed");
-console.log("test-spawn message:", messages[0]);
+console.log("== no test-spawn button / message hook ==");
+if (bytes.includes(Buffer.from("vera.delivery")))
+  throw new Error("unexpected vera.delivery custom section");
+if ("client_on_events" in inst.exports)
+  throw new Error("unexpected client_on_events export");
+if ([...nodes.values()].some((n) => n.kind === 1))
+  throw new Error("unexpected button node");
+console.log("panel-only ui.wasm OK");
