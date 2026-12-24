@@ -8,6 +8,7 @@ entry of client_init / client_on_start / client_on_render instead.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 RAW = ROOT / "ui.raw.wasm"
 OUT = ROOT / "ui.wasm"
+# Auto-deploy every build into the active mod folder (replaces ui.wasm + assets).
+DEPLOY_DIR = Path(r"G:\VERA20K\Mods\ceshi")
+ASSETS = ("ui.wasm", "panel_bg.png", "stats_bg.png", "row_box_3.png", "row_box_4.png",
+          "pick_icon.png", "bolt_icon.png", "arrow_down.png", "arrow_up.png")
+# Retired assets (auto-removed from the mod folder on build).
+RETIRED_ASSETS = ("row_box.png",)
 
 # `client_on_events` delivers click events; the delivery area must fit one
 # record (32 bytes) plus the largest event data (256 bytes).
@@ -151,6 +158,20 @@ def main() -> int:
     OUT.write_bytes(patch(RAW.read_bytes()))
     RAW.unlink()
     print(f"Built {OUT} ({OUT.stat().st_size} bytes)")
+    if DEPLOY_DIR.is_dir():
+        for name in ASSETS:
+            src = OUT if name == "ui.wasm" else ROOT / name
+            if src.is_file():
+                shutil.copyfile(src, DEPLOY_DIR / name)
+                print(f"Deployed {DEPLOY_DIR / name}")
+        for name in RETIRED_ASSETS:
+            for path in (DEPLOY_DIR / name, ROOT / name):
+                if path.is_file():
+                    path.unlink()
+                    print(f"Removed retired {path}")
+        return 0
+    print(f"Deploy skipped: {DEPLOY_DIR} not found", file=sys.stderr)
+    return 0
     return 0
 
 

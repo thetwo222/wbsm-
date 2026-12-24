@@ -40,6 +40,7 @@ declare function client_node_create(kind: i32, parent: i64, props: usize, len: i
 declare function client_action(kind: i32, target: i64, params: usize, len: i32): i32;
 
 // ------------------------------------------------------------------- Consts
+const HOLD_TOP_LEFT: i64 = 0;
 const HOLD_TOP_RIGHT: i64 = 2;
 const HOLD_BOTTOM_LEFT: i64 = 6;
 
@@ -49,6 +50,7 @@ const KIND_BAR: i32 = 7;
 
 // Property IDs (appendix 7 of the VERA20K Wasm API).
 const P_TYPE: i32 = 0;
+const P_OWNER: i32 = 1;
 const P_CATEGORY: i32 = 2;
 const P_HEALTH: i32 = 3;
 const P_STRENGTH: i32 = 4;
@@ -85,17 +87,26 @@ const P_CLICKABLE: i32 = 158;
 const P_FILL: i32 = 163;
 const P_TINT: i32 = 166;
 const P_BACKDROP: i32 = 229;
-/// Frameless bar fills (`Tint` on a Bar node): RTS green for health, gold for XP.
-const HP_TINT: i64 = 0x3CE63C;
-const XP_TINT: i64 = 0xFFD038;
+/// Frameless bar fills (`Tint` on a Bar node). Health follows the retail RA2
+/// condition bands (`ConditionYellow=50%`, `ConditionRed=25%`): green above
+/// 50%, yellow down to 26%, red at or below 25%. XP is a soft lavender.
+const HP_GREEN: i64 = 0x3CE63C;
+const HP_YELLOW: i64 = 0xFFE038;
+const HP_RED: i64 = 0xF02828;
+const XP_TINT: i64 = 0xC8A0FF;
 /// Inline label colours (`\x01RRGGBB` in a Text node's Label), following the
 /// RTS convention: muted labels, bright numbers, cyan armour type, gold ranks.
 /// CSF keys such as `Name:E2` are never coloured: the engine resolves the
 /// whole Label through the string table.
-const COL_LABEL: i64 = 0xA6B2BD;
+const COL_LABEL: i64 = 0x74828F;
+const COL_PANEL_LABEL: i64 = 0xFFFFFF; // pure white labels in the bottom-left panel
+const COL_STATS_LABEL: i64 = 0x6FB8FF; // blue labels in the top-left stats window
 const COL_VALUE: i64 = 0xF2F4EE;
 const COL_ARMOR: i64 = 0x86D8FF;
 const COL_RANK: i64 = 0xFFD038;
+const COL_LOW_POWER: i64 = 0xFF6B6B;
+const COL_OWNED: i64 = 0x2E9E58;     // deep green ✓ for captured tech buildings
+const COL_NOT_OWNED: i64 = 0xC93E3E; // deep red × for uncaptured ones
 
 // Click-to-select on the multi-unit cameos (the local SELECT client action).
 const EV_CLICK: i32 = 0;
@@ -151,7 +162,7 @@ const PIP_WHITE: i64 = 0xF2F4EE;
 const PIP_RED: i64 = 0xF04A4A;
 const PIP_BLUE: i64 = 0x5AA8FF;
 const SLOT_NODES: i32 = 5 + SLOT_PIP_COUNT; // cameo, HP, qty, rank, XP, pips
-const SLOT_CACHE_STRIDE: i32 = 20 + SLOT_PIP_COUNT * 4; // 5 u32 + 7 tints
+const SLOT_CACHE_STRIDE: i32 = 24 + SLOT_PIP_COUNT * 4; // 6 u32 + 7 tints
 const RANK_BADGE_W: i64 = 12;
 const RANK_BADGE_H: i64 = 10;
 const SINGLE_ART_W: i64 = 64;
@@ -166,15 +177,57 @@ const PASS_QTY_W: i64 = 14;
 // switch to per-type "cameo xN" aggregation.
 const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
 
-// Top-right idle-harvester counter. `Relation == 0` is RELATION_SELF,
-// `Category == 1` is a Unit; a miner's `Harvester=` comes from rules, and
-// Stop/Guard (plus Sleep/None) with no movement is an idle harvester.
+// Top-right idle-harvester counter and "总兵力" army scan. `Relation == 0` is
+// RELATION_SELF; `Category` is 0 = Infantry, 1 = Vehicle, 2 = Aircraft,
+// 3 = Building. A miner's `Harvester=` and an MCV's `DeploysInto=` (pointing
+// at a `ConstructionYard=yes` building) come from rules. Stop/Guard (plus
+// Sleep/None) with no movement is an idle harvester.
+const CAT_INFANTRY: i64 = 0;
+const CAT_VEHICLE: i64 = 1;
+const UNIT_HARVESTER: i32 = 1;
+const UNIT_MCV: i32 = 2;
 const HARV_CACHE_SIZE: i32 = 128;
 const MISSION_NONE: i64 = 255;
 const MISSION_SLEEP: i64 = 0;
 const MISSION_GUARD: i64 = 5;
 const MISSION_STOP: i64 = 13;
 const IDLE_REFRESH_SECONDS: f32 = 0.25;
+
+// Top-left stats window: a small triangle button (down = closed, up = open)
+// and a 10-row panel of own-building counts / captured tech-building status
+// / total army size. Building classes are identified from the merged rules
+// (`client_rules_get`) by their authoritative INI keys, cached per TechnoType
+// ID, so modded and newly added factions need no rebuild.
+const STATS_REFRESH_SECONDS: f32 = 0.25;
+const STATS_BTN_X: i64 = 8;
+const STATS_BTN_Y: i64 = 8;
+const STATS_BTN_SIZE: i64 = 18;
+const STATS_X: i64 = 8;
+const STATS_Y: i64 = 30;
+const STATS_W: i64 = 220;
+const STATS_H: i64 = 172;
+const STATS_ROWS: i32 = 10;
+const STATS_ROW_H: i64 = 16;
+const STATS_PAD_X: i64 = 8;
+const STATS_PAD_Y: i64 = 6;
+// Clickable rows (1..4) select all own buildings of that class; row 9
+// ("总兵力") selects all own units.
+const STATS_FIRST_CLICK_ROW: i32 = 1;
+const STATS_LAST_CLICK_ROW: i32 = 4;
+const STATS_TOTAL_UNITS_ROW: i32 = 9;
+const STATS_BOX_COUNT: i32 = 5; // rows 1..4 + row 9 have a clickable outline
+const TYPE_CACHE_SIZE: i32 = 256;
+// Categories in the same order as the nine rows / bit positions.
+const BIT_YARD: u32 = 1 << 0;
+const BIT_BARRACKS: u32 = 1 << 1;
+const BIT_WAR_FACTORY: u32 = 1 << 2;
+const BIT_SHIPYARD: u32 = 1 << 3;
+const BIT_AIR_HQ: u32 = 1 << 4;
+const BIT_OIL: u32 = 1 << 5;
+const BIT_HOSPITAL: u32 = 1 << 6;
+const BIT_REPAIR_SHOP: u32 = 1 << 7;
+const BIT_TECH_AIRPORT: u32 = 1 << 8;
+const CATEGORY_BUILDING: i64 = 3;
 
 // ------------------------------------------------------------------ Buffers
 // Allocated once in client_init so the module has no Wasm start section.
@@ -199,7 +252,10 @@ let passCounts: usize = 0;  // PASS_SLOTS * 4 bytes: counts per distinct passeng
 let aggTypes: usize = 0;    // SLOT_COUNT * 4 bytes: distinct TechnoType IDs in aggregate mode
 let aggCounts: usize = 0;   // SLOT_COUNT * 4 bytes: unit counts per distinct type
 let harvKeys: usize = 0;    // HARV_CACHE_SIZE * 4 bytes: TechnoType IDs
-let harvVals: usize = 0;    // HARV_CACHE_SIZE bytes: 0 empty, 1 no, 2 yes
+let harvVals: usize = 0;    // HARV_CACHE_SIZE bytes: 0 empty, else UNIT_* flags
+let typeKeys: usize = 0;    // TYPE_CACHE_SIZE * 4 bytes: TechnoType IDs
+let typeMasks: usize = 0;   // TYPE_CACHE_SIZE * 4 bytes: 9-bit building class mask
+let statCounts: usize = 0;  // STATS_ROWS * 4 bytes: live counts
 
 let textLen: i32 = 0;
 
@@ -221,12 +277,30 @@ const SINGLE_NODES: i32 = 9 + PASS_SLOTS * 2 + 2; // + XP bar, rank badge
 let nodeMultiPanel: i64 = 0;
 let nodeMultiCount: i64 = 0;
 
-// Top-right idle/total harvester button.
+// Top HUD: pickaxe icon + idle/total harvester button just left of the sidebar,
+// and lightning icon + power drain/output inside the sidebar right of Credits.
 let nodeIdle: i64 = 0;
+let nodePickIcon: i64 = 0;
+let nodePower: i64 = 0;
+let nodeBoltIcon: i64 = 0;
 let cacheIdleLabel: u32 = 0;
+let cachePowerLabel: u32 = 0;
 let idleAccum: f32 = 0;
 let idleCount: i32 = 0;
 let totalHarvesters: i32 = 0;
+let totalUnits: i32 = 0;
+let cachedHouse: i64 = 0;
+
+// Top-left stats toggle + window.
+let nodeStatsToggle: i64 = 0;
+let nodeStatsBg: i64 = 0;
+let statsNodes: usize = 0;   // STATS_ROWS * 8 bytes
+let statsBoxNodes: usize = 0; // STATS_BOX_COUNT * 8 bytes: clickable row outlines
+let statsCache: usize = 0;   // STATS_ROWS * 4 bytes: label hashes
+let cacheToggleArt: u32 = 0;
+let cacheStatsVisible: i32 = -1;
+let statsOpen: bool = false;
+let statsAccum: f32 = 0;
 
 // Caches (avoid rewriting unchanged node properties every frame).
 let cacheMode: i32 = -1;      // 0 = single, 1 = multi, 2 = hidden
@@ -236,6 +310,7 @@ let cacheTitle: u32 = 0;
 let cacheCount: u32 = 0;
 let cacheSubtitle: u32 = 0;
 let cacheFill: i32 = -1;
+let cacheHpTint: i64 = -1;
 let cacheXpFill: i32 = -1;
 let cacheSingleBadge: u32 = 0;
 let cacheHp: u32 = 0;
@@ -271,6 +346,12 @@ function ensureBuffers(): void {
   aggCounts = heap.alloc(SLOT_COUNT * 4);
   harvKeys = heap.alloc(HARV_CACHE_SIZE * 4);
   harvVals = heap.alloc(HARV_CACHE_SIZE);
+  typeKeys = heap.alloc(TYPE_CACHE_SIZE * 4);
+  typeMasks = heap.alloc(TYPE_CACHE_SIZE * 4);
+  statCounts = heap.alloc(STATS_ROWS * 4);
+  statsNodes = heap.alloc(STATS_ROWS * 8);
+  statsBoxNodes = heap.alloc(STATS_BOX_COUNT * 8);
+  statsCache = heap.alloc(STATS_ROWS * 4);
 }
 
 // ------------------------------------------------------------- Text builder
@@ -446,7 +527,7 @@ function slotNode(slot: i32, which: i32): i64 {
 }
 
 function hideSlotPips(slot: i32): void {
-  let pipOff = slotsCache + slot * SLOT_CACHE_STRIDE + 20;
+  let pipOff = slotsCache + slot * SLOT_CACHE_STRIDE + 24;
   for (let k: i32 = 0; k < SLOT_PIP_COUNT; k++) {
     client_set(slotNode(slot, 5 + k), P_VISIBLE, 0);
     store<u32>(pipOff + k * 4, 0);
@@ -471,6 +552,7 @@ function clearSlotCaches(): void {
   cacheSingleArt = 0;
   cacheSingleBadge = 0;
   cacheFill = -1;
+  cacheHpTint = -1;
   cacheXpFill = -1;
 }
 
@@ -521,43 +603,141 @@ function place(kind: i32, x: i64, y: i64, w: i64, h: i64, backdrop: i64): i64 {
   return node;
 }
 
-/// Top-right clickable "idle/total harvesters" counter. Hold=2 (TopRight):
-/// X runs left from the right edge and Y runs down from the top edge.
-function buildIdleCounter(): void {
-  if (nodeIdle != 0) return;
+/// A top-edge node anchored to the right side (Hold=2): X runs left from the
+/// right edge, Y runs down from the top edge.
+function placeTop(kind: i32, x: i64, y: i64, w: i64, h: i64, backdrop: i64): i64 {
   let p = bufProps;
   store<i32>(p, P_HOLD); store<i32>(p + 4, 0); store<i64>(p + 8, HOLD_TOP_RIGHT);
-  store<i32>(p + 16, P_X); store<i32>(p + 20, 0); store<i64>(p + 24, 8);
-  store<i32>(p + 32, P_Y); store<i32>(p + 36, 0); store<i64>(p + 40, 8);
-  store<i32>(p + 48, P_WIDTH); store<i32>(p + 52, 0); store<i64>(p + 56, 132);
-  store<i32>(p + 64, P_HEIGHT); store<i32>(p + 68, 0); store<i64>(p + 72, 18);
+  store<i32>(p + 16, P_X); store<i32>(p + 20, 0); store<i64>(p + 24, x);
+  store<i32>(p + 32, P_Y); store<i32>(p + 36, 0); store<i64>(p + 40, y);
+  store<i32>(p + 48, P_WIDTH); store<i32>(p + 52, 0); store<i64>(p + 56, w);
+  store<i32>(p + 64, P_HEIGHT); store<i32>(p + 68, 0); store<i64>(p + 72, h);
   store<i64>(bufScratch, 0);
-  if (client_node_create(KIND_TEXT, 0, p, 80, bufScratch) != 0) return;
-  nodeIdle = load<i64>(bufScratch);
-  client_set(nodeIdle, P_BACKDROP, 1);
-  client_set(nodeIdle, P_CLICKABLE, 1);
+  if (client_node_create(kind, 0, p, 80, bufScratch) != 0) return 0;
+  let node = load<i64>(bufScratch);
+  if (kind == KIND_TEXT) client_set(node, P_BACKDROP, backdrop);
+  return node;
+}
+
+/// A top-left node (Hold=0): X runs right from the left edge, Y runs down
+/// from the top edge.
+function placeTopLeft(kind: i32, x: i64, y: i64, w: i64, h: i64, backdrop: i64): i64 {
+  let p = bufProps;
+  store<i32>(p, P_HOLD); store<i32>(p + 4, 0); store<i64>(p + 8, HOLD_TOP_LEFT);
+  store<i32>(p + 16, P_X); store<i32>(p + 20, 0); store<i64>(p + 24, x);
+  store<i32>(p + 32, P_Y); store<i32>(p + 36, 0); store<i64>(p + 40, y);
+  store<i32>(p + 48, P_WIDTH); store<i32>(p + 52, 0); store<i64>(p + 56, w);
+  store<i32>(p + 64, P_HEIGHT); store<i32>(p + 68, 0); store<i64>(p + 72, h);
+  store<i64>(bufScratch, 0);
+  if (client_node_create(kind, 0, p, 80, bufScratch) != 0) return 0;
+  let node = load<i64>(bufScratch);
+  if (kind == KIND_TEXT) client_set(node, P_BACKDROP, backdrop);
+  return node;
+}
+
+/// Top HUD: pickaxe + idle/total harvesters, just left of the 168px sidebar,
+/// and lightning + power drain/output inside the sidebar right of Credits.
+/// The two symbols are small pixel PNGs because the engine fonts lack U+26CF
+/// and U+26A1 glyphs.
+function buildTopHud(): void {
+  if (nodeIdle != 0) return;
+  nodePickIcon = placeTop(KIND_IMAGE, 214, 8, 16, 16, 0);
+  if (nodePickIcon != 0) {
+    setArtLiteral(nodePickIcon, "pick_icon.png");
+    client_set(nodePickIcon, P_CLICKABLE, 1);
+  }
+  nodeIdle = placeTop(KIND_TEXT, 172, 8, 38, 18, 1);
+  if (nodeIdle != 0) client_set(nodeIdle, P_CLICKABLE, 1);
+  nodeBoltIcon = placeTop(KIND_IMAGE, 52, 8, 12, 14, 0);
+  if (nodeBoltIcon != 0) setArtLiteral(nodeBoltIcon, "bolt_icon.png");
+  nodePower = placeTop(KIND_TEXT, 4, 8, 48, 18, 1);
   refreshIdleLabel();
+  refreshPowerLabel();
 }
 
 function refreshIdleLabel(): void {
   if (nodeIdle == 0) return;
   textLen = 0;
-  emitColor(COL_LABEL);
-  emitStr("\u95f2\u7f6e\u77ff\u8f66 "); // "Idle harvesters "
-  emitColor(idleCount > 0 ? COL_RANK : COL_VALUE);
+  // Green when every harvester is busy (0 idle), red whenever any is idle.
+  emitColor(idleCount == 0 ? HP_GREEN : COL_LOW_POWER);
   emitNum(<i64>idleCount);
+  emitColor(COL_VALUE);
   emitByte(47); // '/'
   emitNum(<i64>totalHarvesters);
   cacheIdleLabel = setTextCached(nodeIdle, cacheIdleLabel);
 }
 
-/// Is TechnoType `tyId` a harvester? Cached per type; reads `Harvester=yes`
-/// from the same merged rules the engine uses, so new harvesters need no rebuild.
-function isHarvesterType(tyId: i32): bool {
+/// Resolve the local player's house reference by reading `Owner` off any
+/// self-owned object (SeatHouse is 0 for mod modules). Cached across frames.
+function localHouse(): i64 {
+  if (cachedHouse != 0 && getProp(cachedHouse, P_POWER_OUTPUT) >= 0) return cachedHouse;
+  let q = bufQuery;
+  store<i32>(q, 0);                  // scope = 0 (objects)
+  store<i32>(q + 4, 0);              // area = 0 (map)
+  store<i64>(q + 8, 0);
+  store<i32>(q + 16, 0);
+  store<i32>(q + 20, 0);
+  store<i64>(q + 24, 0);
+  store<i64>(q + 32, 0);
+  store<i64>(q + 40, 0);
+  store<i32>(q + 56, 1);             // clause_count = 1
+  store<i32>(q + 60, 0);
+  store<u8>(q + 64, 0); store<u8>(q + 65, 0); store<u8>(q + 66, 0); store<u8>(q + 67, 0);
+  store<i32>(q + 68, P_RELATION); store<i64>(q + 72, 0); // RELATION_SELF
+  let after: i64 = 0;
+  while (true) {
+    store<i64>(q + 48, after);
+    if (client_find(q, 80, bufOut, 8, bufOut + 512) != 0) break;
+    let n = load<i32>(bufOut + 512);
+    let next = load<i64>(bufOut + 520);
+    for (let i: i32 = 0; i < n; i++) {
+      let owner = getProp(load<i64>(bufOut + i * 8), P_OWNER);
+      if (owner > 0) {
+        cachedHouse = owner;
+        return owner;
+      }
+    }
+    if (next == 0) break;
+    after = next;
+  }
+  return 0;
+}
+
+/// `PowerDrain / PowerOutput` for the local house, read from the sim's power
+/// totals. Colour follows the retail RA2 power meter: green with ample spare
+/// capacity (load <= 75%), yellow when approaching the limit (75% < load <
+/// 100%), red when demand meets or exceeds supply (load >= 100%).
+function refreshPowerLabel(): void {
+  if (nodePower == 0) return;
+  let house = localHouse();
+  let drain = house != 0 ? getProp(house, P_POWER_DRAIN) : 0;
+  let output = house != 0 ? getProp(house, P_POWER_OUTPUT) : 0;
+  if (drain < 0) drain = 0;
+  if (output < 0) output = 0;
+  let tint: i64 = COL_LOW_POWER;
+  if (drain == 0 || (output > 0 && drain * 4 <= output * 3)) {
+    tint = HP_GREEN;
+  } else if (output > 0 && drain < output) {
+    tint = HP_YELLOW;
+  }
+  textLen = 0;
+  emitColor(tint);
+  emitNum(drain);
+  emitColor(COL_VALUE);
+  emitByte(47); // '/'
+  emitNum(output);
+  cachePowerLabel = setTextCached(nodePower, cachePowerLabel);
+}
+
+/// Classify TechnoType `tyId` as harvester (`Harvester=yes`) and/or mobile
+/// construction yard (`DeploysInto` pointing at a `ConstructionYard=yes`
+/// building). Cached per type from the same merged rules the engine uses, so
+/// new units and modded factions need no rebuild.
+function classifyUnitType(tyId: i32): i32 {
   let empty = -1;
   for (let i: i32 = 0; i < HARV_CACHE_SIZE; i++) {
     let k = <i32>load<u32>(harvKeys + i * 4);
-    if (k == tyId) return load<u8>(harvVals + i) == 2;
+    if (k == tyId) return <i32>load<u8>(harvVals + i);
     if (k == 0 && empty < 0) empty = i;
   }
   store<i32>(bufScratch + 8, 0);
@@ -566,27 +746,216 @@ function isHarvesterType(tyId: i32): bool {
     let n = load<i32>(bufScratch + 8);
     if (n > 0 && n <= 64) typeLen = n;
   }
-  let yes = false;
+  let flags: i32 = 0;
   if (typeLen > 0) {
-    writeKey(bufScratch + 24, "Harvester", 9);
-    let n = rulesVal(bufTmp, typeLen, bufScratch + 24, 9, bufTmp + 192, 16);
-    if (n > 0) {
-      let b = load<u8>(bufTmp + 192);
-      yes = b == 121 || b == 89 || b == 49; // 'y', 'Y', '1'
+    if (typeRulesBool(bufTmp, typeLen, "Harvester", 9)) flags |= UNIT_HARVESTER;
+    let depLen = typeRulesVal(bufTmp, typeLen, "DeploysInto", 11);
+    if (depLen > 0) {
+      // bufTmp + 96 holds the trimmed deployment target (e.g. GACNST).
+      writeKey(bufScratch + 40, "ConstructionYard", 16);
+      let n = rulesVal(bufTmp + 96, depLen, bufScratch + 40, 16, bufTmp + 192, 16);
+      if (n > 0) {
+        let b = load<u8>(bufTmp + 192);
+        if (b == 121 || b == 89 || b == 49) flags |= UNIT_MCV; // 'y', 'Y', '1'
+      }
     }
   }
   if (empty >= 0) {
     store<u32>(harvKeys + empty * 4, <u32>tyId);
-    store<u8>(harvVals + empty, yes ? 2 : 1);
+    store<u8>(harvVals + empty, <u8>flags);
   }
-  return yes;
+  return flags;
 }
 
-/// Count this player's harvesters and the idle ones; when `collect` is true
-/// also store the idle units' references in `bufHandles` for SELECT.
-function scanIdleHarvesters(collect: bool): void {
+/// Count this player's infantry + vehicles (excluding harvesters and MCVs),
+/// harvesters, and idle harvesters in one pass over both categories. `collect`
+/// mode: 0 = count only, 1 = collect idle harvesters, 2 = collect all own
+/// infantry/tanks except harvesters and MCVs into `bufHandles` for SELECT.
+/// Returns the number of handles collected.
+function scanIdleHarvesters(collect: i32): i32 {
   idleCount = 0;
   totalHarvesters = 0;
+  totalUnits = 0;
+  let collected: i32 = 0;
+  let q = bufQuery;
+  store<i32>(q, 0);                  // scope = 0 (objects)
+  store<i32>(q + 4, 0);              // area = 0 (map)
+  store<i64>(q + 8, 0);
+  store<i32>(q + 16, 0);
+  store<i32>(q + 20, 0);
+  store<i64>(q + 24, 0);
+  store<i64>(q + 32, 0);
+  store<i64>(q + 40, 0);
+  store<i32>(q + 56, 2);             // clause_count = 2 (fixed ABI)
+  store<i32>(q + 60, 0);
+  store<u8>(q + 64, 0); store<u8>(q + 65, 0); store<u8>(q + 66, 0); store<u8>(q + 67, 0);
+  store<i32>(q + 68, P_RELATION); store<i64>(q + 72, 0); // RELATION_SELF
+  // Repeat RELATION_SELF so both infantry (0) and vehicles (1) come back in
+  // one query; Category is filtered per object in the loop.
+  store<u8>(q + 80, 0); store<u8>(q + 81, 0); store<u8>(q + 82, 0); store<u8>(q + 83, 0);
+  store<i32>(q + 84, P_RELATION); store<i64>(q + 88, 0);
+  let after: i64 = 0;
+  while (true) {
+    store<i64>(q + 48, after);
+    if (client_find(q, 96, bufOut, 64, bufOut + 512) != 0) break;
+    let n = load<i32>(bufOut + 512);
+    let next = load<i64>(bufOut + 520);
+    for (let i: i32 = 0; i < n; i++) {
+      let unit = load<i64>(bufOut + i * 8);
+      let cat = getProp(unit, P_CATEGORY);
+      if (cat != CAT_INFANTRY && cat != CAT_VEHICLE) continue;
+      let tyId = <i32>getProp(unit, P_TYPE);
+      let flags = tyId >= 0 ? classifyUnitType(tyId) : 0;
+      if ((flags & UNIT_HARVESTER) != 0) {
+        totalHarvesters++;
+        if (getProp(unit, P_MOVING) != 0) continue;
+        let mission = getProp(unit, P_MISSION);
+        if (mission == MISSION_NONE || mission == MISSION_SLEEP
+            || mission == MISSION_GUARD || mission == MISSION_STOP) {
+          if (collect == 1 && idleCount < MAX_SELECT_HANDLES) {
+            store<i64>(bufHandles + idleCount * 8, unit);
+          }
+          idleCount++;
+        }
+        continue;
+      }
+      if ((flags & UNIT_MCV) != 0) continue;
+      totalUnits++;
+      if (collect == 2 && collected < MAX_SELECT_HANDLES) {
+        store<i64>(bufHandles + collected * 8, unit);
+        collected++;
+      }
+    }
+    if (next == 0) break;
+    after = next;
+  }
+  if (collect == 2) return collected;
+  if (collect == 1) return idleCount < MAX_SELECT_HANDLES ? idleCount : MAX_SELECT_HANDLES;
+  return 0;
+}
+
+// ------------------------------------------------------------ Stats window
+/// Trim whitespace from a rules value in place, returning its new length.
+function trimRules(outPtr: usize, n: i32): i32 {
+  let start: i32 = 0;
+  let end: i32 = n;
+  while (start < end) {
+    let b = load<u8>(outPtr + start);
+    if (b != 32 && b != 9) break;
+    start++;
+  }
+  while (end > start) {
+    let b = load<u8>(outPtr + end - 1);
+    if (b != 32 && b != 9 && b != 10 && b != 13) break;
+    end--;
+  }
+  let len = end - start;
+  for (let i: i32 = 0; i < len; i++) {
+    store<u8>(outPtr + i, load<u8>(outPtr + start + i));
+  }
+  return len;
+}
+
+/// Read a trimmed rules value for TechnoType `secPtr` into `bufTmp + 96` (64 B).
+function typeRulesVal(secPtr: usize, secLen: i32, key: string, keyLen: i32): i32 {
+  writeKey(bufScratch + 24, key, keyLen);
+  let n = rulesVal(secPtr, secLen, bufScratch + 24, keyLen, bufTmp + 96, 64);
+  return n > 0 ? trimRules(bufTmp + 96, n > 64 ? 64 : n) : 0;
+}
+
+function typeRulesBool(secPtr: usize, secLen: i32, key: string, keyLen: i32): bool {
+  let n = typeRulesVal(secPtr, secLen, key, keyLen);
+  if (n == 0) return false;
+  let b = load<u8>(bufTmp + 96);
+  return b == 121 || b == 89 || b == 49; // 'y', 'Y', '1'
+}
+
+function typeRulesInt(secPtr: usize, secLen: i32, key: string, keyLen: i32): i64 {
+  let n = typeRulesVal(secPtr, secLen, key, keyLen);
+  let v: i64 = 0;
+  let start: i32 = 0;
+  if (n > 0 && load<u8>(bufTmp + 96) == 45) start = 1;
+  for (let i: i32 = start; i < n; i++) {
+    let b = load<u8>(bufTmp + 96 + i);
+    if (b < 48 || b > 57) break;
+    v = v * 10 + <i64>(b - 48);
+  }
+  return start == 1 ? -v : v;
+}
+
+function typeRulesEq(secPtr: usize, secLen: i32, key: string, keyLen: i32, word: string): bool {
+  let n = typeRulesVal(secPtr, secLen, key, keyLen);
+  return n > 0 && valEquals(bufTmp + 96, n, word);
+}
+
+/// Nine-bit building class mask from the type's authoritative rules keys:
+/// ConstructionYard, Factory, WeaponsFactory/Naval, ProduceCashAmount,
+/// InfantryGainSelfHeal / Hospital, UnitsGainSelfHeal, CaptureEvaEvent,
+/// SuperWeapon. Cached per TechnoType so rules_get is paid once per type.
+function classifyType(tyId: i32): u32 {
+  for (let i: i32 = 0; i < TYPE_CACHE_SIZE; i++) {
+    if (<i32>load<u32>(typeKeys + i * 4) == tyId) {
+      return load<u32>(typeMasks + i * 4);
+    }
+  }
+  let empty: i32 = -1;
+  for (let i: i32 = 0; i < TYPE_CACHE_SIZE; i++) {
+    if (load<u32>(typeKeys + i * 4) == 0 && empty < 0) empty = i;
+  }
+  store<i32>(bufScratch + 8, 0);
+  let typeLen = 0;
+  if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, bufTmp, 64, bufScratch + 8) == 0) {
+    let n = load<i32>(bufScratch + 8);
+    if (n > 0 && n <= 64) typeLen = n;
+  }
+  let mask: u32 = 0;
+  if (typeLen > 0) {
+    let sec = bufTmp;
+    let isInfantryFactory = typeRulesEq(sec, typeLen, "Factory", 7, "infantrytype");
+    let isAirFactory = typeRulesEq(sec, typeLen, "Factory", 7, "aircrafttype");
+    let isUnitFactory = typeRulesEq(sec, typeLen, "Factory", 7, "unittype");
+    let isNaval = typeRulesBool(sec, typeLen, "Naval", 5);
+    let isWeaponsFactory = typeRulesBool(sec, typeLen, "WeaponsFactory", 14);
+
+    if (typeRulesBool(sec, typeLen, "ConstructionYard", 16)) mask |= BIT_YARD;
+    if (isInfantryFactory) mask |= BIT_BARRACKS;
+    if (isWeaponsFactory) {
+      mask |= isNaval ? BIT_SHIPYARD : BIT_WAR_FACTORY;
+    } else if (isUnitFactory && isNaval) {
+      mask |= BIT_SHIPYARD;
+    }
+    if (isAirFactory) mask |= BIT_AIR_HQ;
+    if (typeRulesInt(sec, typeLen, "ProduceCashAmount", 17) > 0) mask |= BIT_OIL;
+    if (typeRulesInt(sec, typeLen, "InfantryGainSelfHeal", 20) > 0
+        || typeRulesBool(sec, typeLen, "Hospital", 8)) mask |= BIT_HOSPITAL;
+    if (typeRulesInt(sec, typeLen, "UnitsGainSelfHeal", 17) > 0) mask |= BIT_REPAIR_SHOP;
+
+    let evaLen = typeRulesVal(sec, typeLen, "CaptureEvaEvent", 15);
+    if (evaLen > 0) {
+      let eva = bufTmp + 96;
+      if (valEquals(eva, evaLen, "eva_oilrefinerycaptured")) mask |= BIT_OIL;
+      else if (valEquals(eva, evaLen, "eva_hospitalcaptured")) mask |= BIT_HOSPITAL;
+      else if (valEquals(eva, evaLen, "eva_machineshopcaptured")) mask |= BIT_REPAIR_SHOP;
+      else if (valEquals(eva, evaLen, "eva_airfieldcaptured")) mask |= BIT_TECH_AIRPORT;
+    }
+    if ((mask & (BIT_AIR_HQ | BIT_TECH_AIRPORT)) == 0
+        && typeRulesEq(sec, typeLen, "SuperWeapon", 11, "paradropspecial")) {
+      mask |= BIT_TECH_AIRPORT;
+    }
+  }
+  if (empty >= 0) {
+    store<u32>(typeKeys + empty * 4, <u32>tyId);
+    store<u32>(typeMasks + empty * 4, mask);
+  }
+  return mask;
+}
+
+/// Scan all own buildings (`Relation=0`, `Category=3`), tallying the nine rows.
+/// When `collectCat` is 0..3 (barracks, war factory, shipyard, air HQ), also
+/// collects those live building handles into `bufHandles` for SELECT.
+function scanBuildings(collectCat: i32): i32 {
+  for (let i: i32 = 0; i < STATS_ROWS; i++) store<i32>(statCounts + i * 4, 0);
+  let collected: i32 = 0;
   let q = bufQuery;
   store<i32>(q, 0);                  // scope = 0 (objects)
   store<i32>(q + 4, 0);              // area = 0 (map)
@@ -601,7 +970,7 @@ function scanIdleHarvesters(collect: bool): void {
   store<u8>(q + 64, 0); store<u8>(q + 65, 0); store<u8>(q + 66, 0); store<u8>(q + 67, 0);
   store<i32>(q + 68, P_RELATION); store<i64>(q + 72, 0); // RELATION_SELF
   store<u8>(q + 80, 0); store<u8>(q + 81, 0); store<u8>(q + 82, 0); store<u8>(q + 83, 0);
-  store<i32>(q + 84, P_CATEGORY); store<i64>(q + 88, 1); // Unit
+  store<i32>(q + 84, P_CATEGORY); store<i64>(q + 88, CATEGORY_BUILDING);
   let after: i64 = 0;
   while (true) {
     store<i64>(q + 48, after);
@@ -609,22 +978,127 @@ function scanIdleHarvesters(collect: bool): void {
     let n = load<i32>(bufOut + 512);
     let next = load<i64>(bufOut + 520);
     for (let i: i32 = 0; i < n; i++) {
-      let unit = load<i64>(bufOut + i * 8);
-      let tyId = <i32>getProp(unit, P_TYPE);
-      if (tyId < 0 || !isHarvesterType(tyId)) continue;
-      totalHarvesters++;
-      if (getProp(unit, P_MOVING) != 0) continue;
-      let mission = getProp(unit, P_MISSION);
-      if (mission == MISSION_NONE || mission == MISSION_SLEEP
-          || mission == MISSION_GUARD || mission == MISSION_STOP) {
-        if (collect && idleCount < MAX_SELECT_HANDLES) {
-          store<i64>(bufHandles + idleCount * 8, unit);
+      let b = load<i64>(bufOut + i * 8);
+      let tyId = <i32>getProp(b, P_TYPE);
+      if (tyId < 0) continue;
+      let mask = classifyType(tyId);
+      for (let bit: i32 = 0; bit < STATS_ROWS; bit++) {
+        if ((mask & (<u32>1 << bit)) == 0) continue;
+        store<i32>(statCounts + bit * 4, load<i32>(statCounts + bit * 4) + 1);
+        if (collectCat >= 0 && bit == collectCat + STATS_FIRST_CLICK_ROW
+            && collected < MAX_SELECT_HANDLES) {
+          store<i64>(bufHandles + collected * 8, b);
+          collected++;
         }
-        idleCount++;
       }
     }
     if (next == 0) break;
     after = next;
+  }
+  return collected;
+}
+
+function statsRowNode(row: i32): i64 {
+  return load<i64>(statsNodes + row * 8);
+}
+
+function buildStatsPanel(): void {
+  if (nodeStatsToggle != 0) return;
+  nodeStatsToggle = placeTopLeft(KIND_IMAGE, STATS_BTN_X, STATS_BTN_Y,
+                                 STATS_BTN_SIZE, STATS_BTN_SIZE, 1);
+  if (nodeStatsToggle == 0) return;
+  client_set(nodeStatsToggle, P_VISIBLE, 1);
+  client_set(nodeStatsToggle, P_CLICKABLE, 1);
+  nodeStatsBg = placeTopLeft(KIND_IMAGE, STATS_X, STATS_Y, STATS_W, STATS_H, 0);
+  if (nodeStatsBg == 0) return;
+  setArtLiteral(nodeStatsBg, "stats_bg.png");
+  client_set(nodeStatsBg, P_VISIBLE, 0);
+  for (let row: i32 = 0; row < STATS_ROWS; row++) {
+    let clickable = (row >= STATS_FIRST_CLICK_ROW && row <= STATS_LAST_CLICK_ROW)
+                    || row == STATS_TOTAL_UNITS_ROW;
+    if (clickable) {
+      // Outline wraps only the label text, leaving the number outside the box.
+      // "总空指部" is 4 CJK chars; the other clickable rows are 3 chars.
+      let fourChars = row == 4;
+      let box = placeTopLeft(KIND_IMAGE, STATS_X + STATS_PAD_X,
+                             STATS_Y + STATS_PAD_Y + <i64>row * STATS_ROW_H + 1,
+                             fourChars ? 64 : 50, STATS_ROW_H - 2, 0);
+      if (box != 0) setArtLiteral(box, fourChars ? "row_box_4.png" : "row_box_3.png");
+      let slot = row == STATS_TOTAL_UNITS_ROW
+                 ? STATS_BOX_COUNT - 1 : row - STATS_FIRST_CLICK_ROW;
+      store<i64>(statsBoxNodes + slot * 8, box);
+      if (box != 0) client_set(box, P_VISIBLE, 0);
+    }
+    let node = placeTopLeft(KIND_TEXT, STATS_X + STATS_PAD_X,
+                            STATS_Y + STATS_PAD_Y + <i64>row * STATS_ROW_H,
+                            STATS_W - STATS_PAD_X * 2, STATS_ROW_H, 0);
+    store<i64>(statsNodes + row * 8, node);
+    if (clickable) client_set(node, P_CLICKABLE, 1);
+    client_set(node, P_VISIBLE, 0);
+  }
+  setStatsVisible(false);
+}
+
+function setStatsVisible(open: bool): void {
+  let want: i32 = open ? 1 : 0;
+  if (cacheStatsVisible == want) return;
+  cacheStatsVisible = want;
+  statsOpen = open;
+  textLen = 0;
+  emitStr(open ? "arrow_up.png" : "arrow_down.png");
+  cacheToggleArt = setArtCached(nodeStatsToggle, cacheToggleArt);
+  client_set(nodeStatsBg, P_VISIBLE, want);
+  for (let i: i32 = 0; i < STATS_BOX_COUNT; i++) {
+    let box = load<i64>(statsBoxNodes + i * 8);
+    if (box != 0) client_set(box, P_VISIBLE, want);
+  }
+  for (let row: i32 = 0; row < STATS_ROWS; row++) {
+    client_set(statsRowNode(row), P_VISIBLE, want);
+  }
+  if (open) {
+    statsAccum = STATS_REFRESH_SECONDS; // force an immediate refresh
+  }
+}
+
+/// `是否占据` is shown as a deep-green ✓ when owned, deep-red × when not.
+function emitOwned(yes: bool): void {
+  emitColor(yes ? COL_OWNED : COL_NOT_OWNED);
+  emitStr(yes ? "\u2713" : "\u00D7"); // ✓ / ×
+}
+
+function emitStatsLabel(row: i32): void {
+  if (row == 0) emitStr("\u603b\u57fa\u5730   ");          // 总基地
+  else if (row == 1) emitStr("\u603b\u5175\u8425   ");     // 总兵营
+  else if (row == 2) emitStr("\u603b\u91cd\u5de5   ");     // 总重工
+  else if (row == 3) emitStr("\u603b\u8239\u5382   ");     // 总船厂
+  else if (row == 4) emitStr("\u603b\u7a7a\u6307\u90e8 "); // 总空指部
+  else if (row == 5) emitStr("\u6cb9\u7530\u5360\u9886 "); // 油田占领
+  else if (row == 6) emitStr("\u5360\u636e\u533b\u9662 "); // 占据医院
+  else if (row == 7) emitStr("\u79d1\u6280\u7ef4\u4fee\u5382 "); // 科技维修厂
+  else if (row == 8) emitStr("\u79d1\u6280\u673a\u573a "); // 科技机场
+  else if (row == 9) emitStr("\u603b\u5175\u529b   ");     // 总兵力
+}
+
+function refreshStatsLabels(): void {
+  if (!statsOpen) return;
+  for (let row: i32 = 0; row < STATS_ROWS; row++) {
+    let clickable = (row >= STATS_FIRST_CLICK_ROW && row <= STATS_LAST_CLICK_ROW)
+                    || row == STATS_TOTAL_UNITS_ROW;
+    textLen = 0;
+    emitColor(COL_STATS_LABEL);
+    emitStatsLabel(row);
+    let c = row == 9 ? totalUnits : load<i32>(statCounts + row * 4);
+    if (row >= 6 && row <= 8) {
+      emitOwned(c > 0);
+    } else {
+      emitColor(clickable ? COL_RANK : COL_VALUE);
+      emitNum(<i64>c);
+    }
+    let h = fnv(bufText, textLen);
+    let cached = load<u32>(statsCache + row * 4);
+    if (cached != h && client_set_bytes(statsRowNode(row), P_LABEL, bufText, textLen) == 0) {
+      store<u32>(statsCache + row * 4, h);
+    }
   }
 }
 
@@ -659,7 +1133,7 @@ function buildSinglePanel(): void {
   nodeSubtitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 86, 180, 18, 0), 4);
   nodeStatsHp = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 70, 180, 18, 0), 5);
   nodeHpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 64, 246, 6, 0), 6);
-  client_set(nodeHpBar, P_TINT, HP_TINT);
+  client_set(nodeHpBar, P_TINT, HP_GREEN);
   nodeStatsCombat = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 42, 246, 18, 0), 7);
   nodeStatsExtra = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 24, 246, 18, 0), 8);
   // Cargo cameo strip along the bottom, shown only for transports with cargo.
@@ -673,7 +1147,7 @@ function buildSinglePanel(): void {
     registerSingle(img, 9 + i * 2);
     registerSingle(qty, 10 + i * 2);
   }
-  // Yellow experience bar directly under the HP bar, and the game's own
+  // Lavender experience bar directly under the HP bar, and the game's own
   // veteran/elite insignia over the portrait's top-right corner.
   nodeXpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 60, 246, 3, 0), 9 + PASS_SLOTS * 2);
   client_set(nodeXpBar, P_TINT, XP_TINT);
@@ -709,7 +1183,7 @@ function buildMultiPanel(): void {
     // mode). Hidden slots are skipped by the engine's hit test.
     client_set(img, P_CLICKABLE, 1);
     let hp = place(KIND_BAR, x + 2, y + SLOT_BAR_Y_OFF, SLOT_BAR_W, SLOT_BAR_H, 0);
-    client_set(hp, P_TINT, HP_TINT);
+    client_set(hp, P_TINT, HP_GREEN);
     store<i64>(base + 8, hp);
     store<i64>(base + 16, place(KIND_TEXT, x + 2, y, SLOT_BAR_W, 8, 0));
     // Rank insignia over the cameo's top-right corner (created last = on top).
@@ -841,8 +1315,16 @@ function healthPercent(unit: i64): i32 {
   return percent;
 }
 
+/// Retail RA2 health condition bands ([AudioVisual] ConditionYellow=50%,
+/// ConditionRed=25%); drives both the HP bar tint and the HP number colour.
+function healthTint(percent: i32): i64 {
+  if (percent <= 25) return HP_RED;
+  if (percent <= 50) return HP_YELLOW;
+  return HP_GREEN;
+}
+
 /// The engine's `Experience` is in percent (100 = veteran, 200 = elite);
-/// map 0..200 onto a 0..100 bar so the yellow bar shows progress to elite.
+/// map 0..200 onto a 0..100 bar so the lavender bar shows progress to elite.
 function experiencePercent(unit: i64): i32 {
   let exp = getProp(unit, P_EXPERIENCE);
   if (exp <= 0) return 0;
@@ -912,19 +1394,23 @@ function renderSingle(unit: i64, count: i32): void {
 
   // Subtitle: category, rank, type ID.
   textLen = 0;
-  emitColor(COL_LABEL);
+  emitColor(COL_PANEL_LABEL);
   emitStr(categoryName(getProp(unit, P_CATEGORY)));
   emitStr(" / ");
-  emitColor(rank >= 1 ? COL_RANK : COL_LABEL);
+  emitColor(rank >= 1 ? COL_RANK : COL_PANEL_LABEL);
   emitStr(rankName(rank));
-  emitColor(COL_LABEL);
+  emitColor(COL_PANEL_LABEL);
   emitStr(" / ");
   emitColor(COL_VALUE);
   for (let i: i32 = 0; i < typeLen; i++) emitByte(load<u8>(bufTmp + i));
   cacheSubtitle = setTextCached(nodeSubtitle, cacheSubtitle);
 
-  // Health and yellow experience bars, and the HP line.
+  // Health (RA2 condition colour) and lavender experience bars, plus the HP line.
   let percent = healthPercent(unit);
+  let tint = healthTint(percent);
+  if (cacheHpTint != tint && client_set(nodeHpBar, P_TINT, tint) == 0) {
+    cacheHpTint = tint;
+  }
   if (cacheFill != percent && client_set(nodeHpBar, P_FILL, <i64>percent) == 0) {
     cacheFill = percent;
   }
@@ -934,9 +1420,9 @@ function renderSingle(unit: i64, count: i32): void {
   }
 
   textLen = 0;
-  emitColor(COL_LABEL);
+  emitColor(COL_PANEL_LABEL);
   emitStr("HP ");
-  emitColor(COL_VALUE);
+  emitColor(tint);
   let hp = getProp(unit, P_HEALTH);
   let strength = getProp(unit, P_STRENGTH);
   if (hp >= 0) emitNum(hp); else emitByte(45);
@@ -952,7 +1438,7 @@ function renderSingle(unit: i64, count: i32): void {
       let n = load<i32>(bufScratch + 8);
       if (n > 0 && n <= 64) armorLen = n;
     }
-    emitColor(COL_LABEL);
+    emitColor(COL_PANEL_LABEL);
     emitStr("  \u88c5\u7532 ");
     emitColor(COL_ARMOR);
     if (armorLen > 0) {
@@ -966,7 +1452,7 @@ function renderSingle(unit: i64, count: i32): void {
   // Combat stats: weapon Damage/Range live on the WeaponType named by
   // PrimaryWeapon; Speed/Cost live on the TechnoType.
   textLen = 0;
-  emitColor(COL_LABEL);
+  emitColor(COL_PANEL_LABEL);
   let weapon = getProp(unit, P_PRIMARY_WEAPON);
   if (weapon >= 0) {
     let damage = getWeaponProp(<i32>weapon, P_DAMAGE);
@@ -974,7 +1460,7 @@ function renderSingle(unit: i64, count: i32): void {
       emitStr("\u706b\u529b ");
       emitColor(COL_VALUE);
       emitNum(damage);
-      emitColor(COL_LABEL);
+      emitColor(COL_PANEL_LABEL);
       emitStr("  ");
     }
     let range = getWeaponProp(<i32>weapon, P_RANGE);
@@ -982,7 +1468,7 @@ function renderSingle(unit: i64, count: i32): void {
       emitStr("\u5c04\u7a0b ");
       emitColor(COL_VALUE);
       emitNum(range / 256);
-      emitColor(COL_LABEL);
+      emitColor(COL_PANEL_LABEL);
       emitStr("  ");
     }
   }
@@ -991,7 +1477,7 @@ function renderSingle(unit: i64, count: i32): void {
     emitStr("\u901f\u5ea6 ");
     emitColor(COL_VALUE);
     emitNum(speed);
-    emitColor(COL_LABEL);
+    emitColor(COL_PANEL_LABEL);
     emitStr("  ");
   }
   let cost = getTypeProp(tyId, P_COST);
@@ -1004,7 +1490,7 @@ function renderSingle(unit: i64, count: i32): void {
 
   // Extra line: ammo, ore, passengers, power, experience.
   textLen = 0;
-  emitColor(COL_LABEL);
+  emitColor(COL_PANEL_LABEL);
   let ammo = getProp(unit, P_AMMO);
   if (ammo >= 0) {
     emitStr("\u5f39\u836f ");
@@ -1015,7 +1501,7 @@ function renderSingle(unit: i64, count: i32): void {
       emitByte(47);
       emitNum(maxAmmo);
     }
-    emitColor(COL_LABEL);
+    emitColor(COL_PANEL_LABEL);
     emitStr("  ");
   }
   let storage = getProp(unit, P_STORAGE);
@@ -1023,7 +1509,7 @@ function renderSingle(unit: i64, count: i32): void {
     emitStr("\u8f7d\u77ff ");
     emitColor(COL_VALUE);
     emitNum(storage);
-    emitColor(COL_LABEL);
+    emitColor(COL_PANEL_LABEL);
     emitStr("  ");
   }
   let passengers = getProp(unit, P_PASSENGER_COUNT);
@@ -1031,7 +1517,7 @@ function renderSingle(unit: i64, count: i32): void {
     emitStr("\u8f7d\u5458 ");
     emitColor(COL_VALUE);
     emitNum(passengers);
-    emitColor(COL_LABEL);
+    emitColor(COL_PANEL_LABEL);
     emitStr("  ");
   }
   let output = getTypeProp(tyId, P_POWER_OUTPUT);
@@ -1039,7 +1525,7 @@ function renderSingle(unit: i64, count: i32): void {
     emitStr("\u7535\u529b +");
     emitColor(COL_VALUE);
     emitNum(output);
-    emitColor(COL_LABEL);
+    emitColor(COL_PANEL_LABEL);
     emitStr("  ");
   }
   let drain = getTypeProp(tyId, P_POWER_DRAIN);
@@ -1047,13 +1533,13 @@ function renderSingle(unit: i64, count: i32): void {
     emitStr("\u8017\u7535 -");
     emitColor(COL_VALUE);
     emitNum(drain);
-    emitColor(COL_LABEL);
+    emitColor(COL_PANEL_LABEL);
     emitStr("  ");
   }
   let exp = getProp(unit, P_EXPERIENCE);
   if (exp >= 0) {
     emitStr("\u7ecf\u9a8c ");
-    emitColor(COL_RANK);
+    emitColor(XP_TINT); // match the lavender experience bar
     emitNum(exp);
     emitByte(37); // '%'
   }
@@ -1172,7 +1658,7 @@ function passengerPipTint(passenger: i64): i64 {
 function renderSlotPips(slot: i32, unit: i64, cacheOff: usize): void {
   let loaded = getProp(unit, P_PASSENGER_COUNT);
   let left = getProp(unit, P_TRANSPORT_SPACE_LEFT);
-  let pipOff = cacheOff + 20;
+  let pipOff = cacheOff + 24;
   if (loaded <= 0 || loaded + left <= 0) {
     hideSlotPips(slot);
     return;
@@ -1231,7 +1717,7 @@ function renderMulti(count: i32): void {
   textLen = 0;
   emitColor(COL_VALUE);
   emitNum(<i64>count);
-  emitColor(COL_LABEL);
+  emitColor(COL_PANEL_LABEL);
   emitStr(" \u4e2a\u5355\u4f4d");
   cacheMultiCount = setTextCached(nodeMultiCount, cacheMultiCount);
 
@@ -1244,11 +1730,16 @@ function renderMulti(count: i32): void {
     let cFill = <i32>load<u32>(cacheOff + 4);
     let cBadge = load<u32>(cacheOff + 12);
     let cXp = <i32>load<u32>(cacheOff + 16);
+    let cTint = <i32>load<u32>(cacheOff + 20);
 
     let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen, SLOT_ART_W, SLOT_ART_H);
     if (hArt != cArt) store<u32>(cacheOff, hArt);
 
     let percent = healthPercent(unit);
+    let tint = <i32>healthTint(percent);
+    if (cTint != tint && client_set(slotNode(i, 1), P_TINT, <i64>tint) == 0) {
+      store<u32>(cacheOff + 20, <u32>tint);
+    }
     if (cFill != percent && client_set(slotNode(i, 1), P_FILL, <i64>percent) == 0) {
       store<u32>(cacheOff + 4, <u32>percent);
     }
@@ -1320,7 +1811,7 @@ function renderAggregate(count: i32): void {
   textLen = 0;
   emitColor(COL_VALUE);
   emitNum(<i64>count);
-  emitColor(COL_LABEL);
+  emitColor(COL_PANEL_LABEL);
   emitStr(" \u4e2a\u5355\u4f4d");
   cacheMultiCount = setTextCached(nodeMultiCount, cacheMultiCount);
 
@@ -1406,9 +1897,11 @@ export function client_on_start(): void {
   ensureBuffers();
   buildSinglePanel();
   buildMultiPanel();
-  buildIdleCounter();
-  scanIdleHarvesters(false);
+  buildTopHud();
+  buildStatsPanel();
+  scanIdleHarvesters(0);
   refreshIdleLabel();
+  refreshPowerLabel();
 }
 
 export function client_on_events(ptr: usize, count: i32): void {
@@ -1418,11 +1911,36 @@ export function client_on_events(ptr: usize, count: i32): void {
     if (load<i32>(rec) != EV_CLICK) continue;
     if (load<i32>(rec + 20) != -1) continue; // list-row value; we have no lists
     let clicked = load<i64>(rec + 8);
-    if (nodeIdle != 0 && clicked == nodeIdle) {
-      scanIdleHarvesters(true);
+    if ((nodeIdle != 0 && clicked == nodeIdle)
+        || (nodePickIcon != 0 && clicked == nodePickIcon)) {
+      let n = scanIdleHarvesters(1);
       refreshIdleLabel();
-      if (idleCount > 0) emitSelect(bufHandles, idleCount);
+      if (n > 0) emitSelect(bufHandles, n);
       continue;
+    }
+    if (nodeStatsToggle != 0 && clicked == nodeStatsToggle) {
+      setStatsVisible(!statsOpen);
+      if (statsOpen) {
+        scanBuildings(-1);
+        refreshStatsLabels();
+      }
+      continue;
+    }
+    if (statsOpen) {
+      let hitRow: i32 = -1;
+      for (let row: i32 = STATS_FIRST_CLICK_ROW; row <= STATS_TOTAL_UNITS_ROW; row++) {
+        if (statsRowNode(row) == clicked) { hitRow = row; break; }
+      }
+      if (hitRow == STATS_TOTAL_UNITS_ROW) {
+        let n = scanIdleHarvesters(2);
+        if (n > 0) emitSelect(bufHandles, n);
+        continue;
+      }
+      if (hitRow >= STATS_FIRST_CLICK_ROW && hitRow <= STATS_LAST_CLICK_ROW) {
+        let n = scanBuildings(hitRow - STATS_FIRST_CLICK_ROW);
+        if (n > 0) emitSelect(bufHandles, n);
+        continue;
+      }
     }
     let slot = findSlotOfNode(clicked);
     if (slot < 0 || cacheMode != 1) continue;
@@ -1442,12 +1960,22 @@ export function client_on_render(dt: f32, alpha: f32): void {
   ensureBuffers();
   buildSinglePanel();
   buildMultiPanel();
-  buildIdleCounter();
+  buildTopHud();
+  buildStatsPanel();
   idleAccum += dt;
   if (idleAccum >= IDLE_REFRESH_SECONDS) {
     idleAccum = 0;
-    scanIdleHarvesters(false);
+    scanIdleHarvesters(0);
     refreshIdleLabel();
+    refreshPowerLabel();
+  }
+  if (statsOpen) {
+    statsAccum += dt;
+    if (statsAccum >= STATS_REFRESH_SECONDS) {
+      statsAccum = 0;
+      scanBuildings(-1);
+      refreshStatsLabels();
+    }
   }
   let count = selection();
   let mode: i32 = count == 0 ? 2 : (count > 1 ? 1 : 0);

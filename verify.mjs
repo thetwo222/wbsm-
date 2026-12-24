@@ -3,25 +3,33 @@
 import fs from "node:fs";
 
 const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
-const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0, P_CATEGORY = 2;
+const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0, P_OWNER = 1, P_CATEGORY = 2;
 const P_RANK = 14, P_EXPERIENCE = 15, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
 const P_TRANSPORT_SPACE_LEFT = 20;
 const P_SELECTED = 31, P_RELATION = 32, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
+const P_POWER_OUTPUT = 83, P_POWER_DRAIN = 84;
 const P_MISSION = 12, P_MOVING = 26;
 const P_VISIBLE = 156, P_CLICKABLE = 158, P_FILL = 163, P_TINT = 166;
 const P_ART = 152, P_LABEL = 151, P_BACKDROP = 229, P_HOLD = 154;
 const ACTION_SELECT = 5;
-const HP_TINT = 0x3CE63C, XP_TINT = 0xFFD038;
+const HP_GREEN = 0x3CE63C, HP_YELLOW = 0xFFE038, HP_RED = 0xF02828;
+const HP_TINTS = new Set([HP_GREEN, HP_YELLOW, HP_RED]);
+const XP_TINT = 0xC8A0FF;
+const healthTintFor = (pct) => pct <= 25 ? HP_RED : pct <= 50 ? HP_YELLOW : HP_GREEN;
 const PIP_EMPTY_TINT = 0x3A4650;
 const PIP_GREEN = 0x4CE04C, PIP_YELLOW = 0xFFE04A, PIP_WHITE = 0xF2F4EE;
 const PIP_RED = 0xF04A4A, PIP_BLUE = 0x5AA8FF;
 const PIP_TINTS = new Set([PIP_GREEN, PIP_YELLOW, PIP_WHITE, PIP_RED, PIP_BLUE, PIP_EMPTY_TINT]);
 const PIP_BY_TYPE = new Map([["E1", "white"], ["GAPILL", "yellow"], ["DOG", "red"], ["SHK", "blue"]]);
-const COL_LABEL = "\x01A6B2BD", COL_VALUE = "\x01F2F4EE", COL_ARMOR = "\x0186D8FF";
+const COL_LABEL = "\x0174828F", COL_PANEL_LABEL = "\x01FFFFFF";
+const COL_STATS_LABEL = "\x016FB8FF";
+const COL_VALUE = "\x01F2F4EE", COL_ARMOR = "\x0186D8FF";
 function plain(s) { return (s ?? "").replace(/\x01[0-9A-Fa-f]{6}/g, ""); }
 const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
 const PANEL_X = 10, PANEL_Y = 40, PANEL_W = 260, PANEL_H = 124;
 
+const HOUSE_REF = 9000;
+let powerDrain = 150, powerOutput = 200;
 let selectionRefs = [];
 let worldRefs = []; // all objects visible to this player (Relation=0, Category=1)
 const missionByRef = new Map();
@@ -29,6 +37,25 @@ const movingByRef = new Map();
 const relationByRef = new Map();
 const categoryByRef = new Map();
 const HARVESTER_TYPES = new Set(["HARV", "CMIN"]);
+const RULES_BY_TYPE = new Map([
+  ["GACNST", { ConstructionYard: "yes" }],
+  ["NACNST", { ConstructionYard: "yes" }],
+  ["YACNST", { ConstructionYard: "yes" }],
+  ["AMCV", { DeploysInto: "GACNST" }],
+  ["SMCV", { DeploysInto: "NACNST" }],
+  ["PCV", { DeploysInto: "YACNST" }],
+  ["SMIN", { DeploysInto: "YAREFN" }],
+  ["YAREFN", {}],
+  ["GAPILE", { Factory: "InfantryType" }],
+  ["NAHAND", { Factory: "InfantryType" }],
+  ["GAWEAP", { WeaponsFactory: "yes", Naval: "no" }],
+  ["GAYARD", { WeaponsFactory: "yes", Naval: "yes" }],
+  ["GAAIRC", { Factory: "AircraftType" }],
+  ["CAOILD", { ProduceCashAmount: "20", CaptureEvaEvent: " EVA_OilRefineryCaptured" }],
+  ["CAHOSP", { InfantryGainSelfHeal: "1", CaptureEvaEvent: " EVA_HospitalCaptured" }],
+  ["CAMACH", { UnitsGainSelfHeal: "1", CaptureEvaEvent: " EVA_MachineShopCaptured" }],
+  ["CAAIRP", { SuperWeapon: "ParaDropSpecial", CaptureEvaEvent: " EVA_AirfieldCaptured" }],
+]);
 let currentType = "GAPOWR";
 const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
                           [48, "GI"], [49, "MTNK"], [50, "GIICON"]]);
@@ -82,7 +109,12 @@ const imports = {
         const s = HARVESTER_TYPES.has(secName) ? "yes" : "no";
         putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
       }
-      throw new Error(`unexpected rules_get([${secName}], ${k})`);
+      const v = RULES_BY_TYPE.get(secName)?.[k];
+      if (v !== undefined) {
+        putStr(mem, out, v); putI32(mem, lenOut, v.length); return 0;
+      }
+      putI32(mem, lenOut, 0);
+      return 1;
     },
     client_get(ref, prop, out) {
       const hp = (Number(ref) % 4) * 25 + 25;
@@ -98,6 +130,9 @@ const imports = {
         [P_MOVING]: movingByRef.get(Number(ref)) ?? 0,
         [P_RELATION]: relationByRef.get(Number(ref)) ?? 0,
         [P_CATEGORY]: categoryByRef.get(Number(ref)) ?? 1,
+        [P_OWNER]: HOUSE_REF,
+        [P_POWER_DRAIN]: powerDrain,
+        [P_POWER_OUTPUT]: powerOutput,
       };
       if (!(prop in table)) return 1;
       putI64(mem, out, table[prop]);
@@ -119,8 +154,11 @@ const imports = {
       const view = new DataView(mem.buffer);
       const after = Number(view.getBigInt64(query + 48, true));
       const clauses = view.getInt32(query + 56, true);
+      if (len !== 64 + clauses * 16)
+        throw new Error(`Query ABI: ${len} bytes for ${clauses} clauses`);
       let cargo = null;
       let typeFilter = null;
+      let categoryFilter = null;
       let isWorld = false;
       for (let c = 0; c < clauses; c++) {
         const off = query + 64 + c * 16;
@@ -134,6 +172,8 @@ const imports = {
           if (refType !== 1n || nameKind !== 0n)
             throw new Error(`Type clause must use a TechnoType reference, got 0x${raw.toString(16)}`);
           typeFilter = Number(raw & 0xFFFFFFFFn);
+        } else if (prop === P_CATEGORY) {
+          categoryFilter = Number(view.getBigInt64(off + 8, true));
         } else if (prop === P_RELATION) {
           if (view.getBigInt64(off + 8, true) !== 0n)
             throw new Error("relation query must filter RELATION_SELF");
@@ -142,7 +182,8 @@ const imports = {
       }
       const list = cargo ?? (isWorld
         ? worldRefs.filter((r) => (relationByRef.get(Number(r)) ?? 0) === 0
-                            && (categoryByRef.get(Number(r)) ?? 1) === 1)
+                            && (categoryFilter === null
+                                || (categoryByRef.get(Number(r)) ?? 1) === categoryFilter))
         : typeFilter === null
           ? selectionRefs
           : selectionRefs.filter((r) => (typeByRef.get(Number(r)) ?? 45) === typeFilter));
@@ -194,11 +235,15 @@ function render(refs) {
   const isVis = (n) => Number(n.props.get(P_VISIBLE)) === 1;
   const fills = [...nodes.entries()]
     .filter(([, n]) => n.kind === 7 && isVis(n) && n.props.has(P_FILL))
-    .map(([id, n]) => `${id}=${Number(n.props.get(P_FILL))}${Number(n.props.get(P_TINT)) === XP_TINT ? "Y" : Number(n.props.get(P_TINT)) === HP_TINT ? "G" : "?"}`);
-  const yellowBars = [...nodes.entries()]
+    .map(([id, n]) => {
+      const t = Number(n.props.get(P_TINT));
+      const tag = t === XP_TINT ? "P" : t === HP_GREEN ? "G" : t === HP_YELLOW ? "Y" : t === HP_RED ? "R" : "?";
+      return `${id}=${Number(n.props.get(P_FILL))}${tag}`;
+    });
+  const xpBars = [...nodes.entries()]
     .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === XP_TINT);
-  const greenBars = [...nodes.entries()]
-    .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === HP_TINT);
+  const hpBars = [...nodes.entries()]
+    .filter(([, n]) => isVis(n) && n.kind === 7 && HP_TINTS.has(Number(n.props.get(P_TINT))));
   const pipTints = [...nodes.values()]
     .filter((n) => isVis(n) && n.kind === 7 && PIP_TINTS.has(Number(n.props.get(P_TINT))))
     .map((n) => Number(n.props.get(P_TINT)));
@@ -237,7 +282,8 @@ function render(refs) {
   // cameo requests the size of its own node.
   for (const [id, n] of nodes.entries()) {
     if (!isVis(n)) continue;
-    if (Number(n.props.get(P_HOLD) ?? 0) === 2) continue; // top-right HUD counter
+    const hold = Number(n.props.get(P_HOLD) ?? 0);
+    if (hold === 2 || hold === 0) continue; // top-right HUD and top-left stats window
     const x = Number(n.props.get(P_X)), y = Number(n.props.get(P_Y));
     const w = Number(n.props.get(P_WIDTH)), h = Number(n.props.get(P_HEIGHT));
     if (x < PANEL_X || y < PANEL_Y || x + w > PANEL_X + PANEL_W || y + h > PANEL_Y + PANEL_H)
@@ -258,7 +304,7 @@ function render(refs) {
   for (const [id, n] of nodes.entries()) {
     if (!isVis(n) || n.kind !== 7 || Number(n.props.get(P_TINT)) !== XP_TINT) continue;
     const hp = [...nodes.entries()].find(([, h]) =>
-      isVis(h) && h.kind === 7 && Number(h.props.get(P_TINT)) === HP_TINT
+      isVis(h) && h.kind === 7 && HP_TINTS.has(Number(h.props.get(P_TINT)))
       && Number(h.props.get(P_X)) === Number(n.props.get(P_X))
       && Number(h.props.get(P_WIDTH)) === Number(n.props.get(P_WIDTH)));
     if (hp && Number(n.props.get(P_Y)) >= Number(hp[1].props.get(P_Y)))
@@ -268,22 +314,35 @@ function render(refs) {
     .filter(([, n]) => isVis(n) && (n.props.get(P_ART) ?? "").startsWith("rank:"))
     .map(([, n]) => n.props.get(P_ART));
   if (badges.length) console.log(`  rank badges=[${badges.join(", ")}]`);
-  if (refs.length === 0 && visible.length !== 0) throw new Error("UI not hidden when no selection");
-  const wantYellow = refs.length === 0 || refs.length > 18 ? 0 : refs.length === 1 ? 1 : refs.length;
-  if (yellowBars.length !== wantYellow)
-    throw new Error(`yellow XP bars: got ${yellowBars.length}, want ${wantYellow}`);
-  if (greenBars.length !== wantYellow)
-    throw new Error(`green HP bars: got ${greenBars.length}, want ${wantYellow}`);
+  const panelVisible = [...nodes.entries()]
+    .filter(([, n]) => isVis(n) && Number(n.props.get(P_HOLD) ?? 6) === 6);
+  if (refs.length === 0 && panelVisible.length !== 0) throw new Error("UI not hidden when no selection");
+  const wantBars = refs.length === 0 || refs.length > 18 ? 0 : refs.length === 1 ? 1 : refs.length;
+  if (xpBars.length !== wantBars)
+    throw new Error(`lavender XP bars: got ${xpBars.length}, want ${wantBars}`);
+  if (hpBars.length !== wantBars)
+    throw new Error(`HP bars: got ${hpBars.length}, want ${wantBars}`);
+  // Every HP bar and the single-unit HP number follow RA2's condition bands.
+  for (const [id, n] of hpBars) {
+    const fill = Number(n.props.get(P_FILL));
+    const want = healthTintFor(fill);
+    if (Number(n.props.get(P_TINT)) !== want)
+      throw new Error(`HP bar ${id} at ${fill}% has tint ${Number(n.props.get(P_TINT)).toString(16)}, want ${want.toString(16)}`);
+  }
   if (refs.length === 1) {
     if (!labels.some((l) => l.includes("装甲 钢板"))) throw new Error("armor name not shown");
     if (labels.some((l) => l.includes("装甲 2"))) throw new Error("numeric armor still shown");
     const raw = [...nodes.values()].filter((n) => isVis(n) && n.kind === 0).map((n) => n.props.get(P_LABEL) ?? "");
     if (!raw.some((s) => /^Name:[A-Za-z0-9_]+$/.test(s)))
       throw new Error("title CSF key must stay free of inline colour escapes");
-    if (!raw.some((s) => s.includes(`${COL_LABEL}HP ${COL_VALUE}`)))
-      throw new Error("HP label/value colours not separated");
-    if (!raw.some((s) => s.includes(`${COL_LABEL}  \u88c5\u7532 ${COL_ARMOR}`)))
+    const hpPct = (refs[0] % 4) * 25 + 25;
+    const hpCol = `\x01${healthTintFor(hpPct).toString(16).toUpperCase().padStart(6, "0")}`;
+    if (!raw.some((s) => s.includes(`${COL_PANEL_LABEL}HP ${hpCol}`)))
+      throw new Error(`HP label/value colours not separated (${hpPct}% want ${hpCol})`);
+    if (!raw.some((s) => s.includes(`${COL_PANEL_LABEL}  \u88c5\u7532 ${COL_ARMOR}`)))
       throw new Error("armor name colour not separated");
+    if (!raw.some((s) => s.includes(`${COL_PANEL_LABEL}  \u7ecf\u9a8c \x01C8A0FF`)))
+      throw new Error("experience number does not match the lavender XP bar");
     const wantBadges = (rankByRef.get(refs[0]) ?? 0) >= 1 ? 1 : 0;
     if (badges.length !== wantBadges)
       throw new Error(`single rank badge: got ${badges.length}, want ${wantBadges}`);
@@ -385,7 +444,7 @@ console.log("vera.delivery OK");
 console.log("== click-to-select on multi cameos ==");
 const clickable = [...nodes.entries()]
   .filter(([, n]) => Number(n.props.get(P_CLICKABLE)) === 1
-                    && Number(n.props.get(P_HOLD) ?? 0) !== 2);
+                    && Number(n.props.get(P_HOLD) ?? 6) === 6);
 if (clickable.length !== 18)
   throw new Error(`expected 18 clickable cameo slots, got ${clickable.length}`);
 const slotNodes = clickable.map(([id]) => id);
@@ -432,7 +491,7 @@ sendClick(slotNodes[0]);
 if (actions.length !== 0) throw new Error("single mode click produced a selection");
 console.log("click-to-select OK");
 
-console.log("== top-right idle harvester counter ==");
+console.log("== top HUD: pick icon + power bolt ==");
 typeById.set(51, "HARV");
 typeById.set(52, "CMIN");
 worldRefs = [7001, 7002, 7003, 7004, 7005, 7006, 7007];
@@ -447,28 +506,167 @@ missionByRef.set(7004, 12); // Return
 missionByRef.set(7005, 255); // None (idle)
 missionByRef.set(7006, 5); // Guard, but moving
 movingByRef.set(7006, 1);
+powerDrain = 150; powerOutput = 200;
 inst.exports.client_on_render(0.3, 0);
-const idleEntry = [...nodes.entries()]
-  .find(([, n]) => Number(n.props.get(P_HOLD)) === 2 && Number(n.props.get(P_CLICKABLE)) === 1);
-if (!idleEntry) throw new Error("missing top-right idle counter node");
+const topNodes = [...nodes.entries()].filter(([, n]) => Number(n.props.get(P_HOLD)) === 2);
+const pickEntry = topNodes.find(([, n]) => n.props.get(P_ART) === "pick_icon.png");
+const boltEntry = topNodes.find(([, n]) => n.props.get(P_ART) === "bolt_icon.png");
+const idleEntry = topNodes.find(([, n]) => n.props.has(P_LABEL)
+  && Number(n.props.get(P_X)) >= 168);
+const powerEntry = topNodes.find(([, n]) => n.props.has(P_LABEL)
+  && Number(n.props.get(P_X)) < 64);
+if (!pickEntry || !boltEntry || !idleEntry || !powerEntry)
+  throw new Error("missing top HUD icon/label nodes");
 const idleNode = idleEntry[0];
-if (plain(idleEntry[1].props.get(P_LABEL)) !== "闲置矿车 3/6")
-  throw new Error(`idle counter label: got ${plain(idleEntry[1].props.get(P_LABEL))}, want 闲置矿车 3/6`);
+if (plain(idleEntry[1].props.get(P_LABEL)) !== "3/6")
+  throw new Error(`idle counter label: got ${plain(idleEntry[1].props.get(P_LABEL))}, want 3/6`);
+if (String(idleEntry[1].props.get(P_LABEL)) !== "\x01FF6B6B3\x01F2F4EE/6")
+  throw new Error("idle counter should show red idle count and white total");
 if (Number(idleEntry[1].props.get(P_BACKDROP)) !== 1)
   throw new Error("idle counter has no backdrop");
-actions.length = 0;
-sendClick(idleNode);
-if (actions.length !== 1 || actions[0].kind !== ACTION_SELECT
-    || actions[0].handles.join(",") !== "7001,7003,7005")
-  throw new Error(`idle click select wrong: ${JSON.stringify(actions)}`);
-// All mining: zero idle, clicking does nothing.
+if (Number(idleEntry[1].props.get(P_X)) < 168)
+  throw new Error("idle counter overlaps the sidebar credits area");
+if (plain(powerEntry[1].props.get(P_LABEL)) !== "150/200")
+  throw new Error(`power label: got ${plain(powerEntry[1].props.get(P_LABEL))}, want 150/200`);
+if (String(powerEntry[1].props.get(P_LABEL)) !== "\x013CE63C150\x01F2F4EE/200")
+  throw new Error("power drain should be green (75% load) and total white");
+if (Number(powerEntry[1].props.get(P_X)) > 56)
+  throw new Error("power readout is not inside the sidebar to the right of Credits");
+// Near-full load turns the drain yellow; total stays white.
+powerDrain = 180; powerOutput = 200;
+inst.exports.client_on_render(0.3, 0);
+if (String(nodes.get(powerEntry[0]).props.get(P_LABEL)) !== "\x01FFE038180\x01F2F4EE/200")
+  throw new Error("near-full power drain did not turn yellow");
+powerDrain = 150; powerOutput = 200;
+for (const clickNode of [idleNode, pickEntry[0]]) {
+  actions.length = 0;
+  sendClick(clickNode);
+  if (actions.length !== 1 || actions[0].kind !== ACTION_SELECT
+      || actions[0].handles.join(",") !== "7001,7003,7005")
+    throw new Error(`idle click select wrong on node ${clickNode}: ${JSON.stringify(actions)}`);
+}
+// All mining: zero idle, clicking does nothing; low power turns the drain red.
 for (const r of worldRefs) missionByRef.set(r, 10);
 movingByRef.set(7006, 0);
+powerDrain = 250; powerOutput = 200;
 inst.exports.client_on_render(0.3, 0);
-if (plain(nodes.get(idleNode).props.get(P_LABEL)) !== "闲置矿车 0/6")
-  throw new Error("idle counter did not reach 0/6");
+if (String(nodes.get(idleNode).props.get(P_LABEL)) !== "\x013CE63C0\x01F2F4EE/6")
+  throw new Error("zero idle did not turn green with white total");
+if (String(nodes.get(powerEntry[0]).props.get(P_LABEL)) !== "\x01FF6B6B250\x01F2F4EE/200")
+  throw new Error("low-power readout did not turn red with white total");
 actions.length = 0;
 sendClick(idleNode);
 if (actions.length !== 0) throw new Error("click with zero idle produced a selection");
-console.log("idle harvester counter OK");
+console.log("top HUD (pick + power) OK");
+
+console.log("== top-left stats window ==");
+for (const [id, name] of [
+  [60, "GACNST"], [61, "GAPILE"], [62, "NAHAND"], [63, "GAWEAP"],
+  [64, "GAYARD"], [65, "GAAIRC"], [66, "CAOILD"], [67, "CAHOSP"],
+  [68, "CAMACH"], [69, "CAAIRP"], [55, "AMCV"],
+]) typeById.set(id, name);
+const buildingSpec = [
+  [8001, 60], [8002, 61], [8003, 61], [8004, 62],
+  [8005, 63], [8006, 63], [8007, 64], [8008, 65],
+  [8009, 66], [8010, 66], [8011, 67], [8012, 69],
+];
+// Two tanks, one infantry, one harvester and one MCV: 总兵力 must include
+// infantry + tanks and exclude the harvester and MCV.
+const unitSpec = [[8101, 49], [8102, 49], [8103, 51], [8104, 46], [8105, 55]];
+const INFANTRY_TYPES = new Set([46, 47, 48, 50]);
+worldRefs = [...buildingSpec.map(([r]) => r), ...unitSpec.map(([r]) => r)];
+for (const [r, ty] of buildingSpec) {
+  typeByRef.set(r, ty);
+  categoryByRef.set(r, 3);
+  missionByRef.set(r, 5);
+  movingByRef.set(r, 0);
+}
+for (const [r, ty] of unitSpec) {
+  typeByRef.set(r, ty);
+  categoryByRef.set(r, INFANTRY_TYPES.has(ty) ? 0 : 1);
+  missionByRef.set(r, 5);
+  movingByRef.set(r, 0);
+}
+const topLeftNodes = [...nodes.entries()].filter(([, n]) => Number(n.props.get(P_HOLD)) === 0);
+const toggleEntry = topLeftNodes.find(([, n]) => n.props.get(P_ART) === "arrow_down.png");
+if (!toggleEntry) throw new Error("missing top-left down-triangle icon button");
+const toggleNode = toggleEntry[0];
+const statsBgEntry = topLeftNodes.find(([, n]) => n.props.get(P_ART) === "stats_bg.png");
+if (!statsBgEntry || Number(statsBgEntry[1].props.get(P_VISIBLE)) !== 0)
+  throw new Error("stats window must start hidden");
+const rowNodes = topLeftNodes
+  .filter(([, n]) => n.kind === 0 && Number(n.props.get(P_X)) === 16
+                  && Number(n.props.get(P_WIDTH)) === 204)
+  .sort((a, b) => Number(a[1].props.get(P_Y)) - Number(b[1].props.get(P_Y)));
+if (rowNodes.length !== 10) throw new Error(`expected 10 stats rows, got ${rowNodes.length}`);
+if (rowNodes.some(([, n]) => Number(n.props.get(P_VISIBLE)) !== 0))
+  throw new Error("stats rows must start hidden");
+actions.length = 0;
+sendClick(toggleNode);
+if (nodes.get(toggleNode).props.get(P_ART) !== "arrow_up.png")
+  throw new Error("toggle did not switch to up triangle");
+if (Number(statsBgEntry[1].props.get(P_VISIBLE)) !== 1
+    || rowNodes.some(([, n]) => Number(n.props.get(P_VISIBLE)) !== 1))
+  throw new Error("stats window did not open");
+inst.exports.client_on_render(0.3, 0);
+// Confirm the added unit really is a harvester (so excluding it is meaningful).
+if (plain(nodes.get(idleNode).props.get(P_LABEL)) !== "1/1")
+  throw new Error(`harvester not detected in stats fixture: ${plain(nodes.get(idleNode).props.get(P_LABEL))}`);
+const wantLabels = [
+  "总基地   1", "总兵营   3", "总重工   2", "总船厂   1", "总空指部 1",
+  "油田占领 2", "占据医院 ✓", "科技维修厂 ×", "科技机场 ✓", "总兵力   3",
+];
+rowNodes.forEach(([id, n], i) => {
+  const got = plain(n.props.get(P_LABEL));
+  if (got !== wantLabels[i]) throw new Error(`stats row ${i}: got "${got}", want "${wantLabels[i]}"`);
+  const raw = String(n.props.get(P_LABEL));
+  if (!raw.startsWith(COL_STATS_LABEL))
+    throw new Error(`stats row ${i} label is not blue`);
+  if (i === 6 || i === 8) {
+    if (!raw.includes("\x012E9E58✓")) throw new Error(`stats row ${i} is not deep-green ✓`);
+  }
+  if (i === 7) {
+    if (!raw.includes("\x01C93E3E×")) throw new Error(`stats row ${i} is not deep-red ×`);
+  }
+});
+const boxNodes = topLeftNodes.filter(([, n]) =>
+  n.props.get(P_ART) === "row_box_3.png" || n.props.get(P_ART) === "row_box_4.png");
+if (boxNodes.length !== 5
+    || boxNodes.filter(([, n]) => n.props.get(P_ART) === "row_box_3.png").length !== 4
+    || boxNodes.filter(([, n]) => n.props.get(P_ART) === "row_box_4.png").length !== 1)
+  throw new Error(`expected 4x row_box_3.png + 1x row_box_4.png, got ${boxNodes.length}`);
+if (boxNodes.some(([, n]) => Number(n.props.get(P_VISIBLE)) !== 1
+                  || Number(n.props.get(P_WIDTH)) >= 204))
+  throw new Error("clickable row outlines did not wrap only the label text");
+const clickableRows = rowNodes.filter(([, n]) => Number(n.props.get(P_CLICKABLE)) === 1);
+if (clickableRows.length !== 5)
+  throw new Error(`expected 5 clickable stat rows, got ${clickableRows.length}`);
+if (clickableRows[4][0] !== rowNodes[9][0])
+  throw new Error("总兵力 row is not clickable");
+const wantSelect = [
+  "8002,8003,8004", // 总兵营
+  "8005,8006",      // 总重工
+  "8007",           // 总船厂
+  "8008",           // 总空指部
+  "8101,8102,8104", // 总兵力: infantry + tanks, harvester/MCV/buildings excluded
+];
+clickableRows.forEach(([id], i) => {
+  actions.length = 0;
+  sendClick(id);
+  const got = actions.length === 1
+    ? actions[0].handles.map(Number).sort((a, b) => a - b).join(",") : "";
+  const want = wantSelect[i].split(",").map(Number).sort((a, b) => a - b).join(",");
+  if (actions.length !== 1 || actions[0].kind !== ACTION_SELECT || got !== want)
+    throw new Error(`stats row ${i + 1} select wrong: got ${got}, want ${want}`);
+});
+actions.length = 0;
+sendClick(rowNodes[0][0]); // 总基地 is not clickable
+if (actions.length !== 0) throw new Error("non-clickable stat row selected units");
+sendClick(toggleNode);
+if (nodes.get(toggleNode).props.get(P_ART) !== "arrow_down.png"
+    || Number(statsBgEntry[1].props.get(P_VISIBLE)) !== 0
+    || rowNodes.some(([, n]) => Number(n.props.get(P_VISIBLE)) !== 0)
+    || boxNodes.some(([, n]) => Number(n.props.get(P_VISIBLE)) !== 0))
+  throw new Error("stats window did not close");
+console.log("top-left stats window OK");
 console.log("panel-only ui.wasm OK");
