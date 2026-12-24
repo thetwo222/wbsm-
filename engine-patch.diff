@@ -1,58 +1,40 @@
 diff --git a/src/render/sidebar_chrome_layout_art.rs b/src/render/sidebar_chrome_layout_art.rs
-index 92235fd..5c29c3b 100644
+index 92235fd..1f830ae 100644
 --- a/src/render/sidebar_chrome_layout_art.rs
 +++ b/src/render/sidebar_chrome_layout_art.rs
-@@ -214,9 +214,17 @@ impl NamedPictures {
+@@ -214,9 +214,23 @@ impl NamedPictures {
          let palette = route.decode(SIDEBAR_PALETTE, |asset| {
              decode_sidebar_palette(asset.bytes).ok()
          });
-+        // Cameo SHPs are indexed against CAMEO.PAL, not SIDEBAR.PAL. Client
-+        // nodes name cameo SHPs (including ones whose `Cameo=` id does not end
-+        // in ICON, e.g. GOREP.SHP), so draw them with the build bar's palette.
++        // Sidebar cameo SHPs (e.g. GIICON.SHP) are indexed against CAMEO.PAL,
++        // not SIDEBAR.PAL. Client nodes that name a cameo draw with the same
++        // palette as the build bar's cameo atlas.
 +        let cameo_palette = crate::render::sidebar_cameo_atlas::load_cameo_palette(
 +            asset_manager,
 +            "cameo.pal",
 +        );
-+        let chosen = cameo_palette.as_ref().or(palette.as_ref());
          let mut found = redraw;
          for name in fresh {
 -            let frames = match palette.as_ref() {
++            let is_cameo = name.len() >= 8
++                && name[name.len() - 8..].eq_ignore_ascii_case("ICON.SHP");
++            let chosen = if is_cameo {
++                cameo_palette.as_ref().or(palette.as_ref())
++            } else {
++                palette.as_ref()
++            };
 +            let frames = match chosen {
                  Some(palette) => render_named(route, palette, &name),
                  None => [None, None],
              };
 diff --git a/src/sim/ext_modules/client_reads.rs b/src/sim/ext_modules/client_reads.rs
-index 783b34e..e2484e9 100644
+index 783b34e..37706e8 100644
 --- a/src/sim/ext_modules/client_reads.rs
 +++ b/src/sim/ext_modules/client_reads.rs
-@@ -1054,23 +1054,56 @@ pub fn rules_get(
-     }
-     // An absent non-static section answers NotFound without touching dynamic
-     // script/house lists, avoiding both wasted work and list-membership oracles.
--    let Some(ini_section) = ini.section(section) else {
--        return Ok((None, Status::Ok));
--    };
--    if is_static_hidden_section(&ini_section.name) {
--        return Ok((None, Status::Refused));
-+    let ini_section = ini.section(section);
-+    if let Some(sec) = ini_section {
-+        if is_static_hidden_section(&sec.name) {
-+            return Ok((None, Status::Refused));
-+        }
-     }
-     let dynamic_hidden = match view.rules_gate {
--        Some(gate) => check_dynamic_gate(gate, section, &ini_section.name, key),
-+        Some(gate) => check_dynamic_gate(gate, section, ini_section.map_or(section, |s| s.name.as_str()), key),
-         None => {
-             let gate = ClientRulesGate::from_ini(ini);
--            check_dynamic_gate(&gate, section, &ini_section.name, key)
-+            check_dynamic_gate(&gate, section, ini_section.map_or(section, |s| s.name.as_str()), key)
-         }
-     };
+@@ -1070,6 +1070,39 @@ pub fn rules_get(
      if dynamic_hidden {
          return Ok((None, Status::Refused));
      }
--    Ok((ini_section.raw_value(key).map(str::to_owned), Status::Ok))
 +    // VERA extension: `[<TechnoType>] Cameo=` resolves from the exact same
 +    // parsed rules + art data the sidebar build bar uses (`sidebar_cameo_atlas`):
 +    // `rules.object(type).image` -> VERA/PCX cameo -> artmd.ini `Cameo=`.
@@ -86,7 +68,6 @@ index 783b34e..e2484e9 100644
 +            return Ok((Some(format!("{cameo}.SHP")), Status::Ok));
 +        }
 +    }
-+    Ok((ini_section.and_then(|s| s.raw_value(key).map(str::to_owned)), Status::Ok))
+     Ok((ini_section.raw_value(key).map(str::to_owned), Status::Ok))
  }
  
- fn is_static_hidden_section(section: &str) -> bool {
