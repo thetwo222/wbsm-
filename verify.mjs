@@ -9,7 +9,11 @@ const P_TRANSPORT_SPACE_LEFT = 20;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
 const P_VISIBLE = 156, P_FILL = 163, P_TINT = 166, P_ART = 152, P_LABEL = 151;
 const HP_TINT = 0x3CE63C, XP_TINT = 0xFFD038;
-const PIP_TINT = 0x86D8FF, PIP_EMPTY_TINT = 0x3A4650;
+const PIP_EMPTY_TINT = 0x3A4650;
+const PIP_GREEN = 0x4CE04C, PIP_YELLOW = 0xFFE04A, PIP_WHITE = 0xF2F4EE;
+const PIP_RED = 0xF04A4A, PIP_BLUE = 0x5AA8FF;
+const PIP_TINTS = new Set([PIP_GREEN, PIP_YELLOW, PIP_WHITE, PIP_RED, PIP_BLUE, PIP_EMPTY_TINT]);
+const PIP_BY_TYPE = new Map([["E1", "white"], ["GAPILL", "yellow"], ["DOG", "red"], ["SHK", "blue"]]);
 const COL_LABEL = "\x01A6B2BD", COL_VALUE = "\x01F2F4EE", COL_ARMOR = "\x0186D8FF";
 function plain(s) { return (s ?? "").replace(/\x01[0-9A-Fa-f]{6}/g, ""); }
 const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
@@ -54,11 +58,17 @@ const imports = {
     client_rules_get(sec, secLen, key, keyLen, out, cap, lenOut) {
       const k = str(mem, key, keyLen);
       const secName = str(mem, sec, secLen);
-      // The new module only asks for UIName (text title); cameo resolution
-      // happens entirely inside the engine via `Art=cameo:<TechnoType>`.
-      if (k !== "UIName") throw new Error(`unexpected rules_get([${secName}], ${k})`);
-      const s = "Name:" + secName;
-      putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
+      // The module asks for UIName (text title) and Pip (cargo pip colour);
+      // cameo resolution happens entirely inside the engine.
+      if (k === "UIName") {
+        const s = "Name:" + secName;
+        putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
+      }
+      if (k === "Pip") {
+        const s = PIP_BY_TYPE.get(secName) ?? "green";
+        putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
+      }
+      throw new Error(`unexpected rules_get([${secName}], ${k})`);
     },
     client_get(ref, prop, out) {
       const hp = (Number(ref) % 4) * 25 + 25;
@@ -141,12 +151,21 @@ function render(refs) {
     .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === XP_TINT);
   const greenBars = [...nodes.entries()]
     .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === HP_TINT);
-  const pipFilled = [...nodes.values()]
-    .filter((n) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === PIP_TINT).length;
-  const pipEmpty = [...nodes.values()]
-    .filter((n) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === PIP_EMPTY_TINT).length;
-  if (expectPips && (pipFilled !== expectPips[0] || pipEmpty !== expectPips[1]))
-    throw new Error(`passenger pips: got ${pipFilled}/${pipEmpty}, want ${expectPips}`);
+  const pipTints = [...nodes.values()]
+    .filter((n) => isVis(n) && n.kind === 7 && PIP_TINTS.has(Number(n.props.get(P_TINT))))
+    .map((n) => Number(n.props.get(P_TINT)));
+  if (expectPips) {
+    const actual = {};
+    for (const t of pipTints) actual[t] = (actual[t] ?? 0) + 1;
+    for (const [t, want] of Object.entries(expectPips)) {
+      if ((actual[t] ?? 0) !== want)
+        throw new Error(`pip tint ${t}: got ${actual[t] ?? 0}, want ${want}`);
+    }
+    for (const [t, got] of Object.entries(actual)) {
+      if (!(t in expectPips) || expectPips[t] !== got)
+        throw new Error(`unexpected pip tint ${t}: ${got}`);
+    }
+  }
   const qty = [...nodes.entries()]
     .filter(([, n]) => n.kind === 0 && isVis(n) && /^x\d+$/.test(plain(n.props.get(P_LABEL))))
     .map(([id, n]) => `${id}:${plain(n.props.get(P_LABEL))}`);
@@ -274,11 +293,15 @@ render([5000]);
 console.log("== multi-selection passenger pips ==");
 cargoByTransport.clear();
 const transports = makeRefs([49, 49, 45, 49]); // two loaded transports, one plain unit
+typeByRef.set(6001, 46); // E1: Pip=white
+typeByRef.set(6002, 47); // GAPILL: Pip=yellow
+typeByRef.set(6003, 48); // GI: default green
+typeByRef.set(6004, 49); // MTNK: non-infantry, green
 cargoByTransport.set(transports[0], [6001, 6002, 6003]); // 3/5
 cargoByTransport.set(transports[1], [6004]);             // 1/5
-expectPips = [4, 6];
-render(transports);                                      // 4 filled + 6 empty squares
-expectPips = [0, 0];
+expectPips = { [PIP_WHITE]: 1, [PIP_YELLOW]: 1, [PIP_GREEN]: 2, [PIP_EMPTY_TINT]: 6 };
+render(transports);                                      // per-type colours + empty seats
+expectPips = {};
 render(makeRefs([...Array(18).fill(49), ...Array(3).fill(45)])); // aggregate: no pips
 cargoByTransport.clear();
 render(transports);                                      // cargo unloaded: pips gone

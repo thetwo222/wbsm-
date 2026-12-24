@@ -114,25 +114,30 @@ const SLOT_H: i64 = 32;
 // Near the sidebar cameo's own 60x48 (5:4) proportion so aspect-preserving
 // scaling wastes almost no space and never squashes the portrait.
 const SLOT_ART_W: i64 = 36;
-const SLOT_ART_H: i64 = 22;
-const SLOT_ART_Y_OFF: i64 = 10;
+const SLOT_ART_H: i64 = 21;
+const SLOT_ART_Y_OFF: i64 = 11;
 const SLOT_BAR_W: i64 = 36;
 const SLOT_BAR_H: i64 = 3;
-const SLOT_BAR_Y_OFF: i64 = 5;
+const SLOT_BAR_Y_OFF: i64 = 6;
 const SLOT_XP_H: i64 = 2;
-const SLOT_XP_Y_OFF: i64 = 8;
+const SLOT_XP_Y_OFF: i64 = 9;
 // Transport passenger pips: a row of small squares below each slot's bars,
-// filled for loaded passengers and dim for remaining capacity. Bars with their
-// own `Tint` draw as frameless fills, so this needs no engine change.
-const SLOT_PIP_COUNT: i32 = 8;
-const SLOT_PIP_W: i64 = 3;
-const SLOT_PIP_H: i64 = 3;
+// coloured by each passenger's `Pip=` (RA2: green/yellow/white/red/blue),
+// dim for empty seats. Bars with their own `Tint` draw as frameless fills,
+// so this needs no engine change.
+const SLOT_PIP_COUNT: i32 = 7;
+const SLOT_PIP_W: i64 = 4;
+const SLOT_PIP_H: i64 = 4;
 const SLOT_PIP_GAP: i64 = 1;
 const SLOT_PIP_Y_OFF: i64 = 1;
-const PIP_TINT: i64 = 0x86D8FF;
 const PIP_EMPTY_TINT: i64 = 0x3A4650;
+const PIP_GREEN: i64 = 0x4CE04C;
+const PIP_YELLOW: i64 = 0xFFE04A;
+const PIP_WHITE: i64 = 0xF2F4EE;
+const PIP_RED: i64 = 0xF04A4A;
+const PIP_BLUE: i64 = 0x5AA8FF;
 const SLOT_NODES: i32 = 5 + SLOT_PIP_COUNT; // cameo, HP, qty, rank, XP, pips
-const SLOT_CACHE_STRIDE: i32 = 28; // 5 u32 + 8 u8 pip states
+const SLOT_CACHE_STRIDE: i32 = 20 + SLOT_PIP_COUNT * 4; // 5 u32 + 7 tints
 const RANK_BADGE_W: i64 = 12;
 const RANK_BADGE_H: i64 = 10;
 const SINGLE_ART_W: i64 = 64;
@@ -403,7 +408,7 @@ function hideSlotPips(slot: i32): void {
   let pipOff = slotsCache + slot * SLOT_CACHE_STRIDE + 20;
   for (let k: i32 = 0; k < SLOT_PIP_COUNT; k++) {
     client_set(slotNode(slot, 5 + k), P_VISIBLE, 0);
-    store<u8>(pipOff + k, 0);
+    store<u32>(pipOff + k * 4, 0);
   }
 }
 
@@ -965,9 +970,48 @@ function renderPassengers(unit: i64, total: i64): void {
   for (let i: i32 = 0; i < shown; i++) setPassVisible(i, true);
 }
 
+/// Case-insensitive compare of a rules value with a lowercase word.
+function valEquals(ptr: usize, len: i32, word: string): bool {
+  let n = word.length;
+  if (len != n) return false;
+  for (let i: i32 = 0; i < n; i++) {
+    let b = load<u8>(ptr + i);
+    if (b >= 65 && b <= 90) b += 32;
+    if (b != <u8>word.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/// RA2 `Pip=` colour of a passenger TechnoType; green is the default and is
+/// also used for non-infantry cargo.
+function pipColor(ptr: usize, len: i32): i64 {
+  if (valEquals(ptr, len, "yellow")) return PIP_YELLOW;
+  if (valEquals(ptr, len, "white")) return PIP_WHITE;
+  if (valEquals(ptr, len, "red")) return PIP_RED;
+  if (valEquals(ptr, len, "blue")) return PIP_BLUE;
+  return PIP_GREEN;
+}
+
+/// Read `Pip=` of a passenger's TechnoType so each loaded soldier shows the
+/// same pip colour as in the original game's transport panel.
+function passengerPipTint(passenger: i64): i64 {
+  let tyId = <i32>getProp(passenger, P_TYPE);
+  if (tyId < 0) return PIP_GREEN;
+  store<i32>(bufScratch + 8, 0);
+  let typeLen = 0;
+  if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, bufTmp, 64, bufScratch + 8) == 0) {
+    let n = load<i32>(bufScratch + 8);
+    if (n > 0 && n <= 64) typeLen = n;
+  }
+  if (typeLen == 0) return PIP_GREEN;
+  writeKey(bufScratch + 24, "Pip", 3);
+  let pipLen = rulesVal(bufTmp, typeLen, bufScratch + 24, 3, bufText + 256, 32);
+  return pipColor(bufText + 256, pipLen);
+}
+
 /// Show passenger capacity as small squares below a transport's HP/XP bars:
-/// bright squares for loaded passengers, dim squares for the empty seats.
-/// Non-transports and transports without cargo show nothing.
+/// each loaded passenger's square takes its `Pip=` colour, empty seats are
+/// dim. Non-transports and transports without cargo show nothing.
 function renderSlotPips(slot: i32, unit: i64, cacheOff: usize): void {
   let loaded = getProp(unit, P_PASSENGER_COUNT);
   let left = getProp(unit, P_TRANSPORT_SPACE_LEFT);
@@ -978,20 +1022,41 @@ function renderSlotPips(slot: i32, unit: i64, cacheOff: usize): void {
   }
   let capacity = loaded + left;
   if (capacity > SLOT_PIP_COUNT) capacity = SLOT_PIP_COUNT;
+  let wantLoaded = loaded < SLOT_PIP_COUNT ? <i32>loaded : SLOT_PIP_COUNT;
+  let colors = bufText + 320; // up to 7 i64 tints
+  let q = bufQuery;
+  initFindQuery();
+  store<i32>(q + 68, P_TRANSPORT);
+  store<i64>(q + 72, unit);
+  let got: i32 = 0;
+  let after: i64 = 0;
+  while (got < wantLoaded) {
+    store<i64>(q + 48, after);
+    if (client_find(q, 80, bufOut, 64, bufOut + 512) != 0) break;
+    let n = load<i32>(bufOut + 512);
+    let next = load<i64>(bufOut + 520);
+    for (let i: i32 = 0; i < n && got < wantLoaded; i++) {
+      store<i64>(colors + got * 8, passengerPipTint(load<i64>(bufOut + i * 8)));
+      got++;
+    }
+    if (next == 0) break;
+    after = next;
+  }
   for (let k: i32 = 0; k < SLOT_PIP_COUNT; k++) {
     let node = slotNode(slot, 5 + k);
-    if (k >= capacity) {
-      if (load<u8>(pipOff + k) != 0) {
-        client_set(node, P_VISIBLE, 0);
-        store<u8>(pipOff + k, 0);
-      }
-      continue;
+    let want: i64 = 0; // hidden
+    if (k < capacity) {
+      want = k < got ? load<i64>(colors + k * 8) : PIP_EMPTY_TINT;
     }
-    let want: u8 = k < loaded ? 2 : 1;
-    if (load<u8>(pipOff + k) != want) {
-      client_set(node, P_TINT, want == 2 ? PIP_TINT : PIP_EMPTY_TINT);
-      client_set(node, P_VISIBLE, 1);
-      store<u8>(pipOff + k, want);
+    let cached = <i64>load<u32>(pipOff + k * 4);
+    if (cached != want) {
+      if (want != 0) {
+        client_set(node, P_TINT, want);
+        client_set(node, P_VISIBLE, 1);
+      } else {
+        client_set(node, P_VISIBLE, 0);
+      }
+      store<u32>(pipOff + k * 4, <u32>want);
     }
   }
 }
