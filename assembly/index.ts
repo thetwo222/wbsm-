@@ -174,7 +174,7 @@ function ensureBuffers(): void {
   bufQuery = heap.alloc(80);
   bufOut = heap.alloc(528);
   bufProps = heap.alloc(80);
-  bufScratch = heap.alloc(32);
+  bufScratch = heap.alloc(64);
   bufDigits = heap.alloc(24);
   bufUnits = heap.alloc(SLOT_COUNT * 8);
   slotsBase = heap.alloc(SLOT_COUNT * SLOT_NODES * 8);
@@ -185,7 +185,7 @@ function ensureBuffers(): void {
   singleNodes = heap.alloc(SINGLE_NODES * 8);
   // "XXICON.SHP" is the generic cameo every installation has.
   let fallback = "XXICON.SHP";
-  for (let i: i32 = 0; i < 10; i++) store<u8>(bufScratch + 20 + i, <u8>fallback.charCodeAt(i));
+  for (let i: i32 = 0; i < 10; i++) store<u8>(bufScratch + 40 + i, <u8>fallback.charCodeAt(i));
 }
 
 // ------------------------------------------------------------- Text builder
@@ -381,7 +381,7 @@ function buildSinglePanel(): void {
     client_log(bufText, textLen);
     return;
   }
-  client_set_bytes(nodeArtFallback, P_ART, bufScratch + 20, 10);
+  client_set_bytes(nodeArtFallback, P_ART, bufScratch + 40, 10);
   nodeArtCameo = registerSingle(place(KIND_IMAGE, 16, 104, 64, 52, 0), 2);
   client_set(nodeArtCameo, P_VISIBLE, 0);
 
@@ -418,7 +418,7 @@ function buildMultiPanel(): void {
     let img = place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0);
     store<i64>(base, img);
     if (img == 0) continue;
-    client_set_bytes(img, P_ART, bufScratch + 20, 10); // XXICON.SHP
+    client_set_bytes(img, P_ART, bufScratch + 40, 10); // XXICON.SHP
     store<i64>(base + 8, place(KIND_BAR, barX, barY, SLOT_BAR_W, SLOT_BAR_H, 0));
     store<i64>(base + 16, place(KIND_TEXT, x + 3, y + 4, SLOT_BAR_W, 14, 0));
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
@@ -731,7 +731,7 @@ function resolveTypeCameo(tyId: i32, outPtr: usize): i32 {
   if (typeLen < 0 || typeLen > 64) typeLen = 0;
 
   let fileLen = readCameoFile(typeLen, bufScratch + 24);
-  let srcPtr: usize = fileLen > 0 ? bufTmp + STEM_OUT : bufScratch + 20;
+  let srcPtr: usize = fileLen > 0 ? bufTmp + STEM_OUT : bufScratch + 40;
   let srcLen: i32 = fileLen > 0 ? fileLen : 10; // "XXICON.SHP"
   if (srcLen > STEM_CAP) srcLen = STEM_CAP;
   for (let i: i32 = 0; i < srcLen; i++) {
