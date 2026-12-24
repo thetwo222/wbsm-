@@ -80,11 +80,12 @@ const P_BACKDROP: i32 = 229;
 const HP_TINT: i64 = 0x3CE63C;
 const XP_TINT: i64 = 0xFFD038;
 /// Inline label colours (`\x01RRGGBB` in a Text node's Label), following the
-/// RTS convention: muted labels, bright numbers, cyan armour type, gold names.
+/// RTS convention: muted labels, bright numbers, cyan armour type, gold ranks.
+/// CSF keys such as `Name:E2` are never coloured: the engine resolves the
+/// whole Label through the string table.
 const COL_LABEL: i64 = 0xA6B2BD;
 const COL_VALUE: i64 = 0xF2F4EE;
 const COL_ARMOR: i64 = 0x86D8FF;
-const COL_TITLE: i64 = 0xFFE08A;
 const COL_RANK: i64 = 0xFFD038;
 
 const KIND_TYPE: i64 = 1 << 48;
@@ -688,8 +689,10 @@ function renderSingle(unit: i64, count: i32): void {
       titleLen = uiLen;
     }
   }
+  // The title is a CSF key (`Name:E2`). The engine looks up the whole Label
+  // in the string table, so it must stay free of inline-colour escapes;
+  // otherwise the raw key shows instead of the localised unit name.
   textLen = 0;
-  emitColor(COL_TITLE);
   for (let i: i32 = 0; i < titleLen; i++) emitByte(load<u8>(titlePtr + i));
   cacheTitle = setTextCached(nodeTitle, cacheTitle);
 

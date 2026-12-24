@@ -146,80 +146,10 @@ index 3c52101..876822e 100644
              disabled: false,
              node: false,
 diff --git a/src/app/ui_modules/paint.rs b/src/app/ui_modules/paint.rs
-index 547f493..ee6145b 100644
+index 547f493..7292a5e 100644
 --- a/src/app/ui_modules/paint.rs
 +++ b/src/app/ui_modules/paint.rs
-@@ -151,8 +151,9 @@ struct FrameMeasure<'a> {
- 
- impl Measure for FrameMeasure<'_> {
-     fn text(&self, label: &str) -> (i32, i32) {
-+        let shown = label_text(self.csf, label);
-         (
--            self.font.text_width(&label_text(self.csf, label)) as i32,
-+            self.font.text_width(&visible_label(&shown)) as i32,
-             self.font.cell_height() as i32,
-         )
-     }
-@@ -176,13 +177,55 @@ impl Measure for FrameMeasure<'_> {
- }
- 
- /// A `Label` or a list item as shown: its string-table entry when the
--/// table has one, else the text itself (appendix 7.10 `Label`).
-+/// table has one, else the text itself (appendix 7.10 `Label`). Client panels
-+/// may prefix runs with private `\x01RRGGBB` inline colours; each run is
-+/// resolved separately so a coloured CSF key still localises.
- fn label_text(csf: Option<&CsfFile>, label: &str) -> String {
--    csf.and_then(|csf| csf.get(label))
--        .unwrap_or(label)
-+    if !label.contains('\x01') {
-+        return resolve_run(csf, label);
-+    }
-+    let mut out = String::with_capacity(label.len());
-+    let mut rest = label;
-+    while let Some(at) = rest.find('\x01') {
-+        let tail = &rest[at + 1..];
-+        let hex = tail.as_bytes();
-+        if hex.len() < 6 || !hex[..6].iter().all(u8::is_ascii_hexdigit) {
-+            out.push_str(&resolve_run(csf, rest));
-+            return out;
-+        }
-+        out.push_str(&resolve_run(csf, &rest[..at]));
-+        out.push('\x01');
-+        out.push_str(&tail[..6]);
-+        rest = &tail[6..];
-+    }
-+    out.push_str(&resolve_run(csf, rest));
-+    out
-+}
-+
-+fn resolve_run(csf: Option<&CsfFile>, text: &str) -> String {
-+    csf.and_then(|csf| csf.get(text))
-+        .unwrap_or(text)
-         .to_owned()
- }
- 
-+/// The characters of a label once its inline-colour escapes are removed.
-+fn visible_label(text: &str) -> String {
-+    let mut out = String::with_capacity(text.len());
-+    let mut rest = text;
-+    while let Some(at) = rest.find('\x01') {
-+        out.push_str(&rest[..at]);
-+        let tail = &rest[at + 1..];
-+        let hex = tail.as_bytes();
-+        if hex.len() < 6 || !hex[..6].iter().all(u8::is_ascii_hexdigit) {
-+            out.push_str(rest);
-+            return out;
-+        }
-+        rest = &tail[6..];
-+    }
-+    out.push_str(rest);
-+    out
-+}
-+
- /// Lays out and paints the match's client nodes for the frame about to be
- /// drawn: nothing in a match without client modules or map parts. Text is
- /// measured and drawn at the font's raster of now.
-@@ -255,13 +298,48 @@ pub(crate) fn build(
+@@ -255,13 +255,48 @@ pub(crate) fn build(
                  .ask(&renderer.gpu, &renderer.batch_renderer, assets, files);
          }
          match source {
@@ -275,7 +205,7 @@ index 547f493..ee6145b 100644
              // The side's archives are not known yet: looked for once they
              // are.
              None => ui.tree.requeue_art(named),
-@@ -391,6 +469,7 @@ fn node_part(
+@@ -391,6 +426,7 @@ fn node_part(
          group: false,
          hidden: false,
          fill: None,
@@ -283,7 +213,7 @@ index 547f493..ee6145b 100644
          lines: Vec::new(),
          disabled: !gui.enabled(node),
          node: true,
-@@ -429,6 +508,11 @@ fn node_part(
+@@ -429,6 +465,11 @@ fn node_part(
                  Ok(Some(Value::Int(fill))) => (*fill).clamp(0, 100),
                  _ => 0,
              });
@@ -295,20 +225,6 @@ index 547f493..ee6145b 100644
          }
          NodeKind::List => {
              if let Ok(Some(Value::Items(items))) = gui.get(node, Prop::Items) {
-@@ -592,10 +676,12 @@ mod tests {
- 
-     #[test]
-     fn a_label_shows_its_string_table_entry_or_itself() {
--        let csf = test_csf(&[("GUI:Buy", "aaa")]);
-+        let csf = test_csf(&[("GUI:Buy", "aaa"), ("Name:E2", "cons")]);
-         assert_eq!(label_text(Some(&csf), "GUI:Buy"), "aaa");
-         assert_eq!(label_text(Some(&csf), "Wave 3"), "Wave 3");
-         assert_eq!(label_text(None, "GUI:Buy"), "GUI:Buy");
-+        assert_eq!(label_text(Some(&csf), "\x01FFE08AName:E2"), "\x01FFE08Acons");
-+        assert_eq!(visible_label("\x01FFE08Acons"), "cons");
-     }
- 
-     /// A module's nodes are measured with the string table's text, placed,
 diff --git a/src/app/ui_modules/tree.rs b/src/app/ui_modules/tree.rs
 index ecbe0bd..ce43452 100644
 --- a/src/app/ui_modules/tree.rs

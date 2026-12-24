@@ -189,6 +189,8 @@ function render(refs) {
     if (!labels.some((l) => l.includes("装甲 钢板"))) throw new Error("armor name not shown");
     if (labels.some((l) => l.includes("装甲 2"))) throw new Error("numeric armor still shown");
     const raw = [...nodes.values()].filter((n) => isVis(n) && n.kind === 0).map((n) => n.props.get(P_LABEL) ?? "");
+    if (!raw.some((s) => /^Name:[A-Za-z0-9_]+$/.test(s)))
+      throw new Error("title CSF key must stay free of inline colour escapes");
     if (!raw.some((s) => s.includes(`${COL_LABEL}HP ${COL_VALUE}`)))
       throw new Error("HP label/value colours not separated");
     if (!raw.some((s) => s.includes(`${COL_LABEL}  \u88c5\u7532 ${COL_ARMOR}`)))
