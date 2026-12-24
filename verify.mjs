@@ -230,6 +230,16 @@ function render(refs) {
         throw new Error(`art size ${m[1]}x${m[2]} != node ${w}x${h}`);
     }
   }
+  // Hold=6: smaller Y is lower on screen. Every XP bar must sit below its HP bar.
+  for (const [id, n] of nodes.entries()) {
+    if (!isVis(n) || n.kind !== 7 || Number(n.props.get(P_TINT)) !== XP_TINT) continue;
+    const hp = [...nodes.entries()].find(([, h]) =>
+      isVis(h) && h.kind === 7 && Number(h.props.get(P_TINT)) === HP_TINT
+      && Number(h.props.get(P_X)) === Number(n.props.get(P_X))
+      && Number(h.props.get(P_WIDTH)) === Number(n.props.get(P_WIDTH)));
+    if (hp && Number(n.props.get(P_Y)) >= Number(hp[1].props.get(P_Y)))
+      throw new Error(`XP bar ${id} is not below HP bar ${hp[0]}`);
+  }
   const badges = [...nodes.entries()]
     .filter(([, n]) => isVis(n) && (n.props.get(P_ART) ?? "").startsWith("rank:"))
     .map(([, n]) => n.props.get(P_ART));

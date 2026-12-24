@@ -127,9 +127,10 @@ const SLOT_ART_H: i64 = 21;
 const SLOT_ART_Y_OFF: i64 = 11;
 const SLOT_BAR_W: i64 = 36;
 const SLOT_BAR_H: i64 = 3;
-const SLOT_BAR_Y_OFF: i64 = 6;
+// Hold=6: larger Y is higher on screen, so the XP bar sits below the HP bar.
+const SLOT_BAR_Y_OFF: i64 = 8;
 const SLOT_XP_H: i64 = 2;
-const SLOT_XP_Y_OFF: i64 = 9;
+const SLOT_XP_Y_OFF: i64 = 6;
 // Transport passenger pips: a row of small squares below each slot's bars,
 // coloured by each passenger's `Pip=` (RA2: green/yellow/white/red/blue),
 // dim for empty seats. Bars with their own `Tint` draw as frameless fills,
