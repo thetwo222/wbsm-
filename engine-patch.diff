@@ -27,7 +27,7 @@ index a711803..39ab6d7 100644
              g,
              Invalid(format!("unknown client action kind {kind}")),
 diff --git a/src/app/presentation/layout_parts.rs b/src/app/presentation/layout_parts.rs
-index 3c52101..2ce2295 100644
+index 3c52101..dda72cb 100644
 --- a/src/app/presentation/layout_parts.rs
 +++ b/src/app/presentation/layout_parts.rs
 @@ -172,6 +172,8 @@ pub(crate) struct Placed {
@@ -47,17 +47,25 @@ index 3c52101..2ce2295 100644
                  lines,
                  disabled: false,
                  node: false,
-@@ -693,7 +696,8 @@ impl PartsHud {
+@@ -693,7 +696,16 @@ impl PartsHud {
              let [x, y, width, height] = part.rect;
              if let Some(fill) = part.fill {
                  // A bar: a frame in `tint`, black inside, filled from the
 -                // left in `tint`.
-+                // left in `tint`. A client node may set its own colour.
-+                let tint = part.tint.unwrap_or(tint);
++                // left in `tint`. A client node with its own `Tint` (the
++                // yellow experience bar) draws as a frameless fill so the
++                // yellow border cannot make a low value look full.
++                if let Some(own) = part.tint {
++                    let full = width.max(0) * fill / 100;
++                    if full > 0 {
++                        self.fill([x, y, full, height], own);
++                    }
++                    continue;
++                }
                  self.fill(part.rect, tint);
                  let inside = grown(part.rect, -1);
                  self.fill(inside, black);
-@@ -873,6 +877,7 @@ mod tests {
+@@ -873,6 +885,7 @@ mod tests {
              group: false,
              hidden: false,
              fill: None,
