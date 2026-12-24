@@ -40,6 +40,7 @@ declare function client_node_create(kind: i32, parent: i64, props: usize, len: i
 declare function client_action(kind: i32, target: i64, params: usize, len: i32): i32;
 
 // ------------------------------------------------------------------- Consts
+const HOLD_TOP_RIGHT: i64 = 2;
 const HOLD_BOTTOM_LEFT: i64 = 6;
 
 const KIND_TEXT: i32 = 0;
@@ -54,16 +55,19 @@ const P_STRENGTH: i32 = 4;
 const P_HEALTH_PERCENT: i32 = 5;
 const P_X: i32 = 6;
 const P_Y: i32 = 7;
+const P_MISSION: i32 = 12;
 const P_RANK: i32 = 14;
 const P_EXPERIENCE: i32 = 15;
 const P_AMMO: i32 = 16;
 const P_TRANSPORT: i32 = 18;
 const P_STORAGE: i32 = 17;
 const P_PASSENGER_COUNT: i32 = 19;
+const P_MOVING: i32 = 26;
 const P_TRANSPORT_SPACE_LEFT: i32 = 20;
 const P_ARMOR: i32 = 29;
 const P_PRIMARY_WEAPON: i32 = 50;
 const P_SELECTED: i32 = 31;
+const P_RELATION: i32 = 32;
 const P_POWER_OUTPUT: i32 = 83;
 const P_POWER_DRAIN: i32 = 84;
 const P_DAMAGE: i32 = 102;
@@ -162,6 +166,16 @@ const PASS_QTY_W: i64 = 14;
 // switch to per-type "cameo xN" aggregation.
 const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
 
+// Top-right idle-harvester counter. `Relation == 0` is RELATION_SELF,
+// `Category == 1` is a Unit; a miner's `Harvester=` comes from rules, and
+// Stop/Guard (plus Sleep/None) with no movement is an idle harvester.
+const HARV_CACHE_SIZE: i32 = 128;
+const MISSION_NONE: i64 = 255;
+const MISSION_SLEEP: i64 = 0;
+const MISSION_GUARD: i64 = 5;
+const MISSION_STOP: i64 = 13;
+const IDLE_REFRESH_SECONDS: f32 = 0.25;
+
 // ------------------------------------------------------------------ Buffers
 // Allocated once in client_init so the module has no Wasm start section.
 let bufText: usize = 0;     // 512 bytes: text / art-name builder
@@ -184,6 +198,8 @@ let passTypes: usize = 0;   // PASS_SLOTS * 4 bytes: distinct passenger TechnoTy
 let passCounts: usize = 0;  // PASS_SLOTS * 4 bytes: counts per distinct passenger type
 let aggTypes: usize = 0;    // SLOT_COUNT * 4 bytes: distinct TechnoType IDs in aggregate mode
 let aggCounts: usize = 0;   // SLOT_COUNT * 4 bytes: unit counts per distinct type
+let harvKeys: usize = 0;    // HARV_CACHE_SIZE * 4 bytes: TechnoType IDs
+let harvVals: usize = 0;    // HARV_CACHE_SIZE bytes: 0 empty, 1 no, 2 yes
 
 let textLen: i32 = 0;
 
@@ -204,6 +220,13 @@ const SINGLE_NODES: i32 = 9 + PASS_SLOTS * 2 + 2; // + XP bar, rank badge
 // Multi-unit panel backdrop and count label.
 let nodeMultiPanel: i64 = 0;
 let nodeMultiCount: i64 = 0;
+
+// Top-right idle/total harvester button.
+let nodeIdle: i64 = 0;
+let cacheIdleLabel: u32 = 0;
+let idleAccum: f32 = 0;
+let idleCount: i32 = 0;
+let totalHarvesters: i32 = 0;
 
 // Caches (avoid rewriting unchanged node properties every frame).
 let cacheMode: i32 = -1;      // 0 = single, 1 = multi, 2 = hidden
@@ -246,6 +269,8 @@ function ensureBuffers(): void {
   passCounts = heap.alloc(PASS_SLOTS * 4);
   aggTypes = heap.alloc(SLOT_COUNT * 4);
   aggCounts = heap.alloc(SLOT_COUNT * 4);
+  harvKeys = heap.alloc(HARV_CACHE_SIZE * 4);
+  harvVals = heap.alloc(HARV_CACHE_SIZE);
 }
 
 // ------------------------------------------------------------- Text builder
@@ -494,6 +519,113 @@ function place(kind: i32, x: i64, y: i64, w: i64, h: i64, backdrop: i64): i64 {
   let node = load<i64>(bufScratch);
   if (kind == KIND_TEXT) client_set(node, P_BACKDROP, backdrop);
   return node;
+}
+
+/// Top-right clickable "idle/total harvesters" counter. Hold=2 (TopRight):
+/// X runs left from the right edge and Y runs down from the top edge.
+function buildIdleCounter(): void {
+  if (nodeIdle != 0) return;
+  let p = bufProps;
+  store<i32>(p, P_HOLD); store<i32>(p + 4, 0); store<i64>(p + 8, HOLD_TOP_RIGHT);
+  store<i32>(p + 16, P_X); store<i32>(p + 20, 0); store<i64>(p + 24, 8);
+  store<i32>(p + 32, P_Y); store<i32>(p + 36, 0); store<i64>(p + 40, 8);
+  store<i32>(p + 48, P_WIDTH); store<i32>(p + 52, 0); store<i64>(p + 56, 132);
+  store<i32>(p + 64, P_HEIGHT); store<i32>(p + 68, 0); store<i64>(p + 72, 18);
+  store<i64>(bufScratch, 0);
+  if (client_node_create(KIND_TEXT, 0, p, 80, bufScratch) != 0) return;
+  nodeIdle = load<i64>(bufScratch);
+  client_set(nodeIdle, P_BACKDROP, 1);
+  client_set(nodeIdle, P_CLICKABLE, 1);
+  refreshIdleLabel();
+}
+
+function refreshIdleLabel(): void {
+  if (nodeIdle == 0) return;
+  textLen = 0;
+  emitColor(COL_LABEL);
+  emitStr("\u95f2\u7f6e\u77ff\u8f66 "); // "Idle harvesters "
+  emitColor(idleCount > 0 ? COL_RANK : COL_VALUE);
+  emitNum(<i64>idleCount);
+  emitByte(47); // '/'
+  emitNum(<i64>totalHarvesters);
+  cacheIdleLabel = setTextCached(nodeIdle, cacheIdleLabel);
+}
+
+/// Is TechnoType `tyId` a harvester? Cached per type; reads `Harvester=yes`
+/// from the same merged rules the engine uses, so new harvesters need no rebuild.
+function isHarvesterType(tyId: i32): bool {
+  let empty = -1;
+  for (let i: i32 = 0; i < HARV_CACHE_SIZE; i++) {
+    let k = <i32>load<u32>(harvKeys + i * 4);
+    if (k == tyId) return load<u8>(harvVals + i) == 2;
+    if (k == 0 && empty < 0) empty = i;
+  }
+  store<i32>(bufScratch + 8, 0);
+  let typeLen = 0;
+  if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, bufTmp, 64, bufScratch + 8) == 0) {
+    let n = load<i32>(bufScratch + 8);
+    if (n > 0 && n <= 64) typeLen = n;
+  }
+  let yes = false;
+  if (typeLen > 0) {
+    writeKey(bufScratch + 24, "Harvester", 9);
+    let n = rulesVal(bufTmp, typeLen, bufScratch + 24, 9, bufTmp + 192, 16);
+    if (n > 0) {
+      let b = load<u8>(bufTmp + 192);
+      yes = b == 121 || b == 89 || b == 49; // 'y', 'Y', '1'
+    }
+  }
+  if (empty >= 0) {
+    store<u32>(harvKeys + empty * 4, <u32>tyId);
+    store<u8>(harvVals + empty, yes ? 2 : 1);
+  }
+  return yes;
+}
+
+/// Count this player's harvesters and the idle ones; when `collect` is true
+/// also store the idle units' references in `bufHandles` for SELECT.
+function scanIdleHarvesters(collect: bool): void {
+  idleCount = 0;
+  totalHarvesters = 0;
+  let q = bufQuery;
+  store<i32>(q, 0);                  // scope = 0 (objects)
+  store<i32>(q + 4, 0);              // area = 0 (map)
+  store<i64>(q + 8, 0);
+  store<i32>(q + 16, 0);
+  store<i32>(q + 20, 0);
+  store<i64>(q + 24, 0);
+  store<i64>(q + 32, 0);
+  store<i64>(q + 40, 0);
+  store<i32>(q + 56, 2);             // clause_count = 2
+  store<i32>(q + 60, 0);
+  store<u8>(q + 64, 0); store<u8>(q + 65, 0); store<u8>(q + 66, 0); store<u8>(q + 67, 0);
+  store<i32>(q + 68, P_RELATION); store<i64>(q + 72, 0); // RELATION_SELF
+  store<u8>(q + 80, 0); store<u8>(q + 81, 0); store<u8>(q + 82, 0); store<u8>(q + 83, 0);
+  store<i32>(q + 84, P_CATEGORY); store<i64>(q + 88, 1); // Unit
+  let after: i64 = 0;
+  while (true) {
+    store<i64>(q + 48, after);
+    if (client_find(q, 96, bufOut, 64, bufOut + 512) != 0) break;
+    let n = load<i32>(bufOut + 512);
+    let next = load<i64>(bufOut + 520);
+    for (let i: i32 = 0; i < n; i++) {
+      let unit = load<i64>(bufOut + i * 8);
+      let tyId = <i32>getProp(unit, P_TYPE);
+      if (tyId < 0 || !isHarvesterType(tyId)) continue;
+      totalHarvesters++;
+      if (getProp(unit, P_MOVING) != 0) continue;
+      let mission = getProp(unit, P_MISSION);
+      if (mission == MISSION_NONE || mission == MISSION_SLEEP
+          || mission == MISSION_GUARD || mission == MISSION_STOP) {
+        if (collect && idleCount < MAX_SELECT_HANDLES) {
+          store<i64>(bufHandles + idleCount * 8, unit);
+        }
+        idleCount++;
+      }
+    }
+    if (next == 0) break;
+    after = next;
+  }
 }
 
 function registerSingle(node: i64, idx: i32): i64 {
@@ -1274,6 +1406,9 @@ export function client_on_start(): void {
   ensureBuffers();
   buildSinglePanel();
   buildMultiPanel();
+  buildIdleCounter();
+  scanIdleHarvesters(false);
+  refreshIdleLabel();
 }
 
 export function client_on_events(ptr: usize, count: i32): void {
@@ -1282,7 +1417,14 @@ export function client_on_events(ptr: usize, count: i32): void {
     let rec = ptr + <usize>i * 32;
     if (load<i32>(rec) != EV_CLICK) continue;
     if (load<i32>(rec + 20) != -1) continue; // list-row value; we have no lists
-    let slot = findSlotOfNode(load<i64>(rec + 8));
+    let clicked = load<i64>(rec + 8);
+    if (nodeIdle != 0 && clicked == nodeIdle) {
+      scanIdleHarvesters(true);
+      refreshIdleLabel();
+      if (idleCount > 0) emitSelect(bufHandles, idleCount);
+      continue;
+    }
+    let slot = findSlotOfNode(clicked);
     if (slot < 0 || cacheMode != 1) continue;
     if (cacheAggregate) {
       selectAggregateType(<i32>load<u32>(aggTypes + slot * 4));
@@ -1300,6 +1442,13 @@ export function client_on_render(dt: f32, alpha: f32): void {
   ensureBuffers();
   buildSinglePanel();
   buildMultiPanel();
+  buildIdleCounter();
+  idleAccum += dt;
+  if (idleAccum >= IDLE_REFRESH_SECONDS) {
+    idleAccum = 0;
+    scanIdleHarvesters(false);
+    refreshIdleLabel();
+  }
   let count = selection();
   let mode: i32 = count == 0 ? 2 : (count > 1 ? 1 : 0);
   setMode(mode);

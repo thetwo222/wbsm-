@@ -3,12 +3,13 @@
 import fs from "node:fs";
 
 const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
-const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
+const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0, P_CATEGORY = 2;
 const P_RANK = 14, P_EXPERIENCE = 15, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
 const P_TRANSPORT_SPACE_LEFT = 20;
-const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
+const P_SELECTED = 31, P_RELATION = 32, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
+const P_MISSION = 12, P_MOVING = 26;
 const P_VISIBLE = 156, P_CLICKABLE = 158, P_FILL = 163, P_TINT = 166;
-const P_ART = 152, P_LABEL = 151;
+const P_ART = 152, P_LABEL = 151, P_BACKDROP = 229, P_HOLD = 154;
 const ACTION_SELECT = 5;
 const HP_TINT = 0x3CE63C, XP_TINT = 0xFFD038;
 const PIP_EMPTY_TINT = 0x3A4650;
@@ -22,6 +23,12 @@ const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
 const PANEL_X = 10, PANEL_Y = 40, PANEL_W = 260, PANEL_H = 124;
 
 let selectionRefs = [];
+let worldRefs = []; // all objects visible to this player (Relation=0, Category=1)
+const missionByRef = new Map();
+const movingByRef = new Map();
+const relationByRef = new Map();
+const categoryByRef = new Map();
+const HARVESTER_TYPES = new Set(["HARV", "CMIN"]);
 let currentType = "GAPOWR";
 const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
                           [48, "GI"], [49, "MTNK"], [50, "GIICON"]]);
@@ -71,6 +78,10 @@ const imports = {
         const s = PIP_BY_TYPE.get(secName) ?? "green";
         putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
       }
+      if (k === "Harvester") {
+        const s = HARVESTER_TYPES.has(secName) ? "yes" : "no";
+        putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
+      }
       throw new Error(`unexpected rules_get([${secName}], ${k})`);
     },
     client_get(ref, prop, out) {
@@ -83,6 +94,10 @@ const imports = {
         [P_PASSENGER_COUNT]: (cargoByTransport.get(Number(ref)) ?? []).length,
         [P_TRANSPORT_SPACE_LEFT]: cargoByTransport.has(Number(ref))
           ? 5 - (cargoByTransport.get(Number(ref)) ?? []).length : -1,
+        [P_MISSION]: missionByRef.get(Number(ref)) ?? 5, // Guard
+        [P_MOVING]: movingByRef.get(Number(ref)) ?? 0,
+        [P_RELATION]: relationByRef.get(Number(ref)) ?? 0,
+        [P_CATEGORY]: categoryByRef.get(Number(ref)) ?? 1,
       };
       if (!(prop in table)) return 1;
       putI64(mem, out, table[prop]);
@@ -106,6 +121,7 @@ const imports = {
       const clauses = view.getInt32(query + 56, true);
       let cargo = null;
       let typeFilter = null;
+      let isWorld = false;
       for (let c = 0; c < clauses; c++) {
         const off = query + 64 + c * 16;
         const prop = view.getInt32(off + 4, true);
@@ -118,11 +134,18 @@ const imports = {
           if (refType !== 1n || nameKind !== 0n)
             throw new Error(`Type clause must use a TechnoType reference, got 0x${raw.toString(16)}`);
           typeFilter = Number(raw & 0xFFFFFFFFn);
+        } else if (prop === P_RELATION) {
+          if (view.getBigInt64(off + 8, true) !== 0n)
+            throw new Error("relation query must filter RELATION_SELF");
+          isWorld = true;
         }
       }
-      const list = cargo ?? (typeFilter === null
-        ? selectionRefs
-        : selectionRefs.filter((r) => (typeByRef.get(Number(r)) ?? 45) === typeFilter));
+      const list = cargo ?? (isWorld
+        ? worldRefs.filter((r) => (relationByRef.get(Number(r)) ?? 0) === 0
+                            && (categoryByRef.get(Number(r)) ?? 1) === 1)
+        : typeFilter === null
+          ? selectionRefs
+          : selectionRefs.filter((r) => (typeByRef.get(Number(r)) ?? 45) === typeFilter));
       const slice = list.slice(after, after + cap);
       for (let i = 0; i < slice.length; i++) putI64(mem, out + i * 8, slice[i]);
       putI32(mem, res, slice.length);
@@ -214,6 +237,7 @@ function render(refs) {
   // cameo requests the size of its own node.
   for (const [id, n] of nodes.entries()) {
     if (!isVis(n)) continue;
+    if (Number(n.props.get(P_HOLD) ?? 0) === 2) continue; // top-right HUD counter
     const x = Number(n.props.get(P_X)), y = Number(n.props.get(P_Y));
     const w = Number(n.props.get(P_WIDTH)), h = Number(n.props.get(P_HEIGHT));
     if (x < PANEL_X || y < PANEL_Y || x + w > PANEL_X + PANEL_W || y + h > PANEL_Y + PANEL_H)
@@ -360,7 +384,8 @@ console.log("vera.delivery OK");
 
 console.log("== click-to-select on multi cameos ==");
 const clickable = [...nodes.entries()]
-  .filter(([, n]) => Number(n.props.get(P_CLICKABLE)) === 1);
+  .filter(([, n]) => Number(n.props.get(P_CLICKABLE)) === 1
+                    && Number(n.props.get(P_HOLD) ?? 0) !== 2);
 if (clickable.length !== 18)
   throw new Error(`expected 18 clickable cameo slots, got ${clickable.length}`);
 const slotNodes = clickable.map(([id]) => id);
@@ -406,4 +431,44 @@ actions.length = 0;
 sendClick(slotNodes[0]);
 if (actions.length !== 0) throw new Error("single mode click produced a selection");
 console.log("click-to-select OK");
+
+console.log("== top-right idle harvester counter ==");
+typeById.set(51, "HARV");
+typeById.set(52, "CMIN");
+worldRefs = [7001, 7002, 7003, 7004, 7005, 7006, 7007];
+for (const r of worldRefs) {
+  typeByRef.set(r, r === 7006 ? 52 : r === 7007 ? 49 : 51);
+  missionByRef.set(r, 5);
+  movingByRef.set(r, 0);
+}
+missionByRef.set(7002, 10); // Harvest
+missionByRef.set(7003, 13); // Stop (idle)
+missionByRef.set(7004, 12); // Return
+missionByRef.set(7005, 255); // None (idle)
+missionByRef.set(7006, 5); // Guard, but moving
+movingByRef.set(7006, 1);
+inst.exports.client_on_render(0.3, 0);
+const idleEntry = [...nodes.entries()]
+  .find(([, n]) => Number(n.props.get(P_HOLD)) === 2 && Number(n.props.get(P_CLICKABLE)) === 1);
+if (!idleEntry) throw new Error("missing top-right idle counter node");
+const idleNode = idleEntry[0];
+if (plain(idleEntry[1].props.get(P_LABEL)) !== "闲置矿车 3/6")
+  throw new Error(`idle counter label: got ${plain(idleEntry[1].props.get(P_LABEL))}, want 闲置矿车 3/6`);
+if (Number(idleEntry[1].props.get(P_BACKDROP)) !== 1)
+  throw new Error("idle counter has no backdrop");
+actions.length = 0;
+sendClick(idleNode);
+if (actions.length !== 1 || actions[0].kind !== ACTION_SELECT
+    || actions[0].handles.join(",") !== "7001,7003,7005")
+  throw new Error(`idle click select wrong: ${JSON.stringify(actions)}`);
+// All mining: zero idle, clicking does nothing.
+for (const r of worldRefs) missionByRef.set(r, 10);
+movingByRef.set(7006, 0);
+inst.exports.client_on_render(0.3, 0);
+if (plain(nodes.get(idleNode).props.get(P_LABEL)) !== "闲置矿车 0/6")
+  throw new Error("idle counter did not reach 0/6");
+actions.length = 0;
+sendClick(idleNode);
+if (actions.length !== 0) throw new Error("click with zero idle produced a selection");
+console.log("idle harvester counter OK");
 console.log("panel-only ui.wasm OK");
