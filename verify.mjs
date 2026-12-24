@@ -112,7 +112,12 @@ const imports = {
         if (prop === P_TRANSPORT) {
           cargo = cargoByTransport.get(Number(view.getBigInt64(off + 8, true))) ?? [];
         } else if (prop === P_TYPE) {
-          typeFilter = Number(view.getBigInt64(off + 8, true));
+          const raw = view.getBigInt64(off + 8, true);
+          const refType = (raw >> 48n) & 0xFFFFn;
+          const nameKind = (raw >> 32n) & 0xFFFFn;
+          if (refType !== 1n || nameKind !== 0n)
+            throw new Error(`Type clause must use a TechnoType reference, got 0x${raw.toString(16)}`);
+          typeFilter = Number(raw & 0xFFFFFFFFn);
         }
       }
       const list = cargo ?? (typeFilter === null

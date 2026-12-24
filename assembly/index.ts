@@ -1244,7 +1244,9 @@ function selectAggregateType(tyId: i32): void {
   store<u8>(q + 82, 0);           // scope
   store<u8>(q + 83, 0);           // reserved
   store<i32>(q + 84, P_TYPE);
-  store<i64>(q + 88, <i64>tyId);
+  // `Type` is a typed reference: (REF_TYPE << 48) | (NAME_TECHNO_TYPE << 32) | id.
+  // NAME_TECHNO_TYPE is 0, so KIND_TYPE | id is the exact value getProp returns.
+  store<i64>(q + 88, KIND_TYPE | <i64>tyId);
   let n: i32 = 0;
   let after: i64 = 0;
   while (n < MAX_SELECT_HANDLES) {
