@@ -13,7 +13,7 @@ const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
 // Simulates the engine's artmd.ini + rules Image= resolution, which the
 // patched client_rules_get([<Type>], "Cameo") exposes as "<NAME>.SHP".
 const cameoByType = new Map([
-  ["GAPOWR", "POWERICON.SHP"], ["E1", "E1ICON.SHP"], ["GAPILL", "PILLICON.SHP"],
+  ["GAPOWR", "POWERICON.SHP"], ["E1", null], ["GAPILL", "PILLICON"],
   ["GI", "GIICON.SHP"], ["MTNK", "MTNKICON.SHP"], ["GAPILE", "BRRKICON.SHP"],
   ["GAOREP", "GOREP.SHP"], ["YACNST", "YCONICON.SHP"], ["GACNST", null],
   ["NAPOWR", "POWERICON.SHP"], ["GAWEAP", "WEAPICON.SHP"],
@@ -50,7 +50,7 @@ const imports = {
       const secName = str(mem, sec, secLen);
       let s = "";
       if (k === "UIName") s = "Name:" + secName;
-      else if (k === "Image") s = "XX";
+      else if (k === "Image") s = secName === "E1" ? "GI" : "XX";
       else if (k === "Cameo") {
         cameoQueries++;
         if (!cameoByType.has(secName)) return 1;

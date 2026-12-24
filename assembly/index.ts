@@ -526,23 +526,67 @@ function rankName(rank: i64): string {
   return "新兵";
 }
 
-/// Ask the engine for the exact cameo the sidebar build bar uses for `[TYPE]`.
-/// The engine resolves rules Image= inheritance and artmd.ini Cameo= live, so
-/// any new mod unit gets its portrait without rebuilding this module.
-/// Writes the exact `<NAME>.SHP` file into bufTmp + STEM_OUT and returns its
-/// length (0 = none). No declared cameo -> 0; caller shows XXICON.SHP, exactly
-/// like the game's own sidebar.
+/// Turn a declared cameo id (`GIICON`, `GIICON.SHP`, `GOREP.SHP`, `AAA;BBB`)
+/// into the exact SHP filename the sidebar loads, written to bufTmp + STEM_OUT.
+/// The first alternative wins; `stem` gets `ICON.SHP` unless it already has an
+/// extension or ends with `ICON`.
+function normalizeCameoFile(srcPtr: usize, srcLen: i32): i32 {
+  let out: usize = bufTmp + STEM_OUT;
+  let wrote: i32 = 0;
+  let hasDot: bool = false;
+  for (let i: i32 = 0; i < srcLen; i++) {
+    let b = load<u8>(srcPtr + i);
+    if (b == 59) break; // ';' separates alternative cameos
+    let ch = (b >= 97 && b <= 122) ? b - 32 : b;
+    let ok = (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) ||
+             ch == 95 || ch == 45 || ch == 46;
+    if (!ok) continue;
+    if (ch == 46) hasDot = true;
+    if (wrote < 40) { store<u8>(out + wrote, ch); wrote++; }
+  }
+  if (wrote == 0) return 0;
+  let endsIcon = wrote >= 4 &&
+    load<u8>(out + wrote - 4) == 73 && load<u8>(out + wrote - 3) == 67 &&
+    load<u8>(out + wrote - 2) == 79 && load<u8>(out + wrote - 1) == 78;
+  if (!hasDot) {
+    if (!endsIcon) {
+      store<u8>(out + wrote, 73); store<u8>(out + wrote + 1, 67);
+      store<u8>(out + wrote + 2, 79); store<u8>(out + wrote + 3, 78);
+      wrote += 4;
+    }
+    store<u8>(out + wrote, 46); store<u8>(out + wrote + 1, 83);
+    store<u8>(out + wrote + 2, 72); store<u8>(out + wrote + 3, 80);
+    wrote += 4;
+  }
+  return wrote;
+}
+
+/// Resolve the cameo the sidebar build bar uses for `[TYPE]`.
+/// Primary path: the engine's authoritative `[<Type>] Cameo` (built from the
+/// parsed rules + artmd.ini, exactly like the sidebar). Fallback path: read
+/// `[<Type>] Image=` from the merged INI and retry `[<Image>] Cameo` there,
+/// covering any inherited/parsed object the primary path could not resolve.
+/// Writes the exact `<NAME>.SHP` into bufTmp + STEM_OUT; 0 = none (XXICON.SHP).
 function readCameoFile(typeLen: i32, keyBuf: usize): i32 {
   if (typeLen <= 0) return 0;
   writeKey(keyBuf, "Cameo", 5);
-  let n = rulesVal(bufTmp, typeLen, keyBuf, 5, bufTmp + STEM_OUT, STEM_CAP);
-  if (n > 0) {
-    // Take the first alternative when `Cameo=AAA;BBB`.
-    for (let i: i32 = 0; i < n; i++) {
-      if (load<u8>(bufTmp + STEM_OUT + i) == 59) { n = i; break; }
+  let n = rulesVal(bufTmp, typeLen, keyBuf, 5, bufTmp + 224, 24);
+  if (n > 0) return normalizeCameoFile(bufTmp + 224, n);
+
+  // Image= inheritance fallback (e.g. E1 -> Image=GI -> [GI] Cameo=GIICON).
+  writeKey(keyBuf, "Image", 5);
+  let imgLen = rulesVal(bufTmp, typeLen, keyBuf, 5, bufTmp + 208, 16);
+  if (imgLen > 0 && imgLen <= 16) {
+    let isNone = imgLen == 2 &&
+      load<u8>(bufTmp + 208) == 88 && load<u8>(bufTmp + 209) == 88; // "XX"
+    if (!isNone) {
+      writeKey(keyBuf, "Cameo", 5);
+      let cn = rulesVal(bufTmp + 208, imgLen, keyBuf, 5, bufTmp + 224, 24);
+      if (cn > 0) return normalizeCameoFile(bufTmp + 224, cn);
+      return normalizeCameoFile(bufTmp + 208, imgLen);
     }
   }
-  return n;
+  return 0;
 }
 
 function healthPercent(unit: i64): i32 {
