@@ -11,7 +11,7 @@ index 547f493..43d6b0a 100644
              ),
              // The side's archives are not known yet: looked for once they
 diff --git a/src/render/sidebar_cameo_atlas.rs b/src/render/sidebar_cameo_atlas.rs
-index bcce580..d7863ec 100644
+index bcce580..abe70f3 100644
 --- a/src/render/sidebar_cameo_atlas.rs
 +++ b/src/render/sidebar_cameo_atlas.rs
 @@ -116,7 +116,7 @@ enum CameoKind {
@@ -32,7 +32,7 @@ index bcce580..d7863ec 100644
      type_id: &str,
      asset_manager: &AssetManager,
      rules: &RuleSet,
-@@ -353,6 +353,34 @@ fn render_cameo(
+@@ -353,6 +353,60 @@ fn render_cameo(
      render_object_cameo(type_id, rules_image, asset_manager, rules, palette)
  }
  
@@ -40,8 +40,12 @@ index bcce580..d7863ec 100644
 +/// entry for a client UI node. Client modules name it `cameo:<TechnoType>` in
 +/// `Art`, so they inherit the build bar's Image= inheritance, artmd.ini Cameo=,
 +/// VERA/PCX cameos, palette and placeholder without guessing any file name.
++/// `size` optionally scales the RGBA to the client node's own dimensions
++/// (`cameo:<Type>@<W>x<H>`), as client image nodes otherwise draw at the
++/// picture's native pixel size instead of their Width/Height.
 +pub(crate) fn client_cameo_entry(
 +    type_id: &str,
++    size: Option<(u32, u32)>,
 +    asset_manager: &AssetManager,
 +    rules: &RuleSet,
 +) -> Option<crate::render::sidebar_chrome::RenderedChromeEntry> {
@@ -56,12 +60,34 @@ index bcce580..d7863ec 100644
 +    .into_iter()
 +    .find_map(|name| load_cameo_palette(asset_manager, name))?;
 +    let cameo = render_cameo(type_id, asset_manager, rules, &palette)?;
++    let (rgba, width, height) = match size {
++        Some((w, h)) if w > 0 && h > 0 && (w, h) != (cameo.width, cameo.height) => {
++            let scaled = resize_rgba_nearest(&cameo.rgba, cameo.width, cameo.height, w, h);
++            (scaled, w, h)
++        }
++        _ => (cameo.rgba, cameo.width, cameo.height),
++    };
 +    Some(crate::render::sidebar_chrome::RenderedChromeEntry {
-+        rgba: cameo.rgba,
-+        indices: vec![0u8; (cameo.width * cameo.height) as usize],
-+        width: cameo.width,
-+        height: cameo.height,
++        rgba,
++        indices: vec![0u8; (width as usize) * (height as usize)],
++        width,
++        height,
 +    })
++}
++
++/// Nearest-neighbour RGBA resize, keeping the pixel-art edges crisp.
++fn resize_rgba_nearest(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
++    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
++    for y in 0..dh {
++        let sy = (y * sh / dh).min(sh - 1);
++        for x in 0..dw {
++            let sx = (x * sw / dw).min(sw - 1);
++            let src = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
++            let dst = ((y as usize) * (dw as usize) + (x as usize)) * 4;
++            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
++        }
++    }
++    out
 +}
 +
  fn render_object_cameo(
@@ -89,7 +115,7 @@ index 1a1471a..3d7ab77 100644
  
  struct ExtraRenderedEntry {
 diff --git a/src/render/sidebar_chrome_layout_art.rs b/src/render/sidebar_chrome_layout_art.rs
-index 92235fd..42ab6a1 100644
+index 92235fd..07cd4da 100644
 --- a/src/render/sidebar_chrome_layout_art.rs
 +++ b/src/render/sidebar_chrome_layout_art.rs
 @@ -164,9 +164,10 @@ impl NamedPictures {
@@ -112,22 +138,33 @@ index 92235fd..42ab6a1 100644
          names: impl IntoIterator<Item = String>,
      ) -> bool {
          let mut names: Vec<String> = names.into_iter().collect();
-@@ -216,6 +218,26 @@ impl NamedPictures {
+@@ -216,6 +218,37 @@ impl NamedPictures {
          });
          let mut found = redraw;
          for name in fresh {
-+            // `cameo:<TechnoType>` asks for the exact picture the sidebar
-+            // build bar draws for that type (including its palette, Image=
-+            // inheritance, artmd.ini Cameo= and placeholder). Client modules
-+            // thus need no per-unit table and no file-name guesses.
-+            if let Some((prefix, type_id)) = name.split_once(':')
++            // `cameo:<TechnoType>` (optionally `@<W>x<H>`) asks for the exact
++            // picture the sidebar build bar draws for that type (including its
++            // palette, Image= inheritance, artmd.ini Cameo= and placeholder).
++            // Client modules thus need no per-unit table and no file-name
++            // guesses; an explicit size scales the cameo to the node's rect.
++            if let Some((prefix, rest)) = name.split_once(':')
 +                && prefix.eq_ignore_ascii_case("cameo")
 +            {
 +                // Without rules the cameo cannot be resolved yet; leave the
 +                // name uncached so the next frame asks again.
 +                let Some(rules) = rules else { continue };
++                let (type_id, size) = match rest.split_once('@') {
++                    Some((ty, dims)) => {
++                        let size = dims
++                            .split_once(['x', 'X'])
++                            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
++                            .filter(|(w, h)| *w > 0 && *w <= 256 && *h > 0 && *h <= 256);
++                        (ty, size)
++                    }
++                    None => (rest, None),
++                };
 +                let Some(cameo) = crate::render::sidebar_cameo_atlas::client_cameo_entry(
-+                    type_id, asset_manager, rules,
++                    type_id, size, asset_manager, rules,
 +                ) else {
 +                    log::warn!("Art={name}: unknown cameo type; the node shows none");
 +                    continue;
@@ -139,7 +176,7 @@ index 92235fd..42ab6a1 100644
              let frames = match palette.as_ref() {
                  Some(palette) => render_named(route, palette, &name),
                  None => [None, None],
-@@ -343,8 +365,8 @@ mod tests {
+@@ -343,8 +376,8 @@ mod tests {
              ares: false,
          };
          // Nothing to find: no texture is made, the names stay unknown.
@@ -150,7 +187,7 @@ index 92235fd..42ab6a1 100644
          let names: Vec<_> = pictures
              .rendered
              .pictures
-@@ -352,12 +374,12 @@ mod tests {
+@@ -352,12 +385,12 @@ mod tests {
              .map(|(name, _)| name.as_str())
              .collect();
          assert_eq!(names, ["x.shp", "y.pcx"]);

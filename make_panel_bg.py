@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate the two semi-transparent grey panel backgrounds (exact pixel size).
+"""Generate the shared semi-transparent grey panel background (exact pixel size).
 
 Client Wasm nodes have no RGBA fill property: `Backdrop` only draws opaque
 black under text, and Image nodes draw pictures at their native pixel size.
-So each panel gets a matching-size RGBA PNG with a 1px lighter border.
+So single and multi selection share one exact-size RGBA PNG with a 1px border.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ MOD = Path("G:/VERA20K/Mods/ceshi")
 
 PANELS = {
     "panel_bg.png": (260, 124),
-    "panel_multi_bg.png": (340, 226),
 }
 
 FILL = (46, 46, 46, 190)     # semi-transparent dark grey (~75% opaque)

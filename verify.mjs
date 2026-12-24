@@ -6,6 +6,8 @@ const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
 const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
 const P_VISIBLE = 156, P_FILL = 163, P_ART = 152, P_LABEL = 151;
+const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
+const PANEL_X = 10, PANEL_Y = 40, PANEL_W = 260, PANEL_H = 124;
 
 let selectionRefs = [];
 let currentType = "GAPOWR";
@@ -81,7 +83,12 @@ const imports = {
     },
     client_node_create(kind, parent, props, len, out) {
       const id = nextNode++;
-      nodes.set(id, { kind, props: new Map() });
+      const p = new Map();
+      const view = new DataView(mem.buffer);
+      for (let off = 0; off + 16 <= len; off += 16) {
+        p.set(view.getInt32(props + off, true), Number(view.getBigInt64(props + off + 8, true)));
+      }
+      nodes.set(id, { kind, props: p });
       putI64(mem, out, id);
       return 0;
     },
@@ -122,6 +129,27 @@ function render(refs) {
   console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] logs=[${log.join(" | ")}]`);
   if (refs.length === 1) console.log(`  labels=[${labels.join(" | ")}]`);
   log.length = 0;
+  // Geometry contract: single and multi share one 260x124 frame, every visible
+  // node fits inside it, the backdrop is the same exact-size PNG, and every
+  // cameo requests the size of its own node.
+  for (const [id, n] of nodes.entries()) {
+    if (!isVis(n)) continue;
+    const x = Number(n.props.get(P_X)), y = Number(n.props.get(P_Y));
+    const w = Number(n.props.get(P_WIDTH)), h = Number(n.props.get(P_HEIGHT));
+    if (x < PANEL_X || y < PANEL_Y || x + w > PANEL_X + PANEL_W || y + h > PANEL_Y + PANEL_H)
+      throw new Error(`node ${id} outside shared panel: ${x},${y} ${w}x${h}`);
+    const art = n.props.get(P_ART) ?? "";
+    if (art.endsWith(".png")) {
+      if (art !== "panel_bg.png" || x !== PANEL_X || y !== PANEL_Y || w !== PANEL_W || h !== PANEL_H)
+        throw new Error(`unexpected backdrop ${art} ${x},${y} ${w}x${h}`);
+    }
+    if (art.startsWith("cameo:")) {
+      const m = /^cameo:[^@]+@(\d+)x(\d+)$/.exec(art);
+      if (!m) throw new Error(`cameo without explicit size: ${art}`);
+      if (Number(m[1]) !== w || Number(m[2]) !== h)
+        throw new Error(`cameo size ${m[1]}x${m[2]} != node ${w}x${h}`);
+    }
+  }
   if (refs.length === 0 && visible.length !== 0) throw new Error("UI not hidden when no selection");
   if (refs.length === 1) {
     if (!labels.some((l) => l.includes("装甲 钢板"))) throw new Error("armor name not shown");
@@ -152,8 +180,8 @@ function makeRefs(typeIds) {
 }
 
 console.log("== aggregation threshold ==");
-render(makeRefs(Array(24).fill(45)));                    // 24: full grid + bars
-render(makeRefs(Array(25).fill(45)));                    // 25: one cameo x25, no bars
+render(makeRefs(Array(18).fill(45)));                    // 18: full grid + bars
+render(makeRefs(Array(19).fill(45)));                    // 19: aggregate cameo x19, no bars
 render(makeRefs([...Array(20).fill(45), ...Array(15).fill(46), ...Array(5).fill(47)]));
 render(makeRefs([1, 2, 3, 4]));                          // back to normal multi
 render([]);                                              // hidden again

@@ -80,26 +80,30 @@ const NAME_KIND_TECHNO_TYPE: i32 = 0;
 const NAME_KIND_WEAPON: i32 = 1;
 const NAME_KIND_ARMOR: i32 = 8;
 
-// Panel geometry (Hold=6 is BottomLeft: Y from the battlefield bottom edge).
+// Shared panel geometry (Hold=6 is BottomLeft: Y from the battlefield bottom).
+// Single and multi selection use the exact same frame, position and background
+// so switching between them never changes the panel's size.
 const PANEL_X: i64 = 10;
 const PANEL_Y: i64 = 40;
 const PANEL_WIDTH: i64 = 260;
 const PANEL_HEIGHT: i64 = 124;
 
-// Multi-selection grid: 6 columns x 4 rows, one cameo + one HP bar per unit.
-// The extra 20 px at the top holds the selection count clear of the top row.
-const MULTI_WIDTH: i64 = 340;
-const MULTI_HEIGHT: i64 = 246;
+// Multi-selection grid: 6 columns x 3 rows inside the shared 260x124 frame.
+// One cameo + one HP bar per unit, or one cameo + "xN" per type when full.
+const GRID_X: i64 = PANEL_X + 7;
+const GRID_Y: i64 = PANEL_Y + 4;
 const MULTI_COLS: i32 = 6;
-const MULTI_ROWS: i32 = 4;
+const MULTI_ROWS: i32 = 3;
 const SLOT_COUNT: i32 = MULTI_COLS * MULTI_ROWS;
-const SLOT_W: i64 = 54;
-const SLOT_H: i64 = 54;
-const SLOT_ART_W: i64 = 48;
-const SLOT_ART_H: i64 = 36;
-const SLOT_BAR_W: i64 = 48;
-const SLOT_BAR_H: i64 = 6;
+const SLOT_W: i64 = 41;
+const SLOT_H: i64 = 31;
+const SLOT_ART_W: i64 = 36;
+const SLOT_ART_H: i64 = 22;
+const SLOT_BAR_W: i64 = 36;
+const SLOT_BAR_H: i64 = 3;
 const SLOT_NODES: i32 = 3; // cameo image, HP bar, qty text
+const SINGLE_ART_W: i64 = 64;
+const SINGLE_ART_H: i64 = 52;
 // Beyond this many units the grid cannot show one cameo + HP bar per unit;
 // switch to per-type "cameo xN" aggregation.
 const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
@@ -113,12 +117,12 @@ let bufOut: usize = 0;      // 528 bytes: 64 find results + FindResult
 let bufProps: usize = 0;    // 80 bytes: 5 PropValues
 let bufScratch: usize = 0;  // 64 bytes: scalar out / len_out / rules key
 let bufDigits: usize = 0;   // 24 bytes: decimal conversion scratch
-let bufUnits: usize = 0;    // 192 bytes: up to 24 selected unit refs
-let slotsBase: usize = 0;   // 24 * 3 * 8 bytes: slot node handles
-let slotsCache: usize = 0;  // 24 * 4 * 4 bytes: art hash + bar fill / qty hash
+let bufUnits: usize = 0;    // SLOT_COUNT * 8 bytes: selected unit refs
+let slotsBase: usize = 0;   // SLOT_COUNT * 3 * 8 bytes: slot node handles
+let slotsCache: usize = 0;  // SLOT_COUNT * 4 * 4 bytes: art hash + bar fill / qty hash
 let singleNodes: usize = 0; // SINGLE_NODES * 8 bytes
-let aggTypes: usize = 0;    // 24 * 4 bytes: distinct TechnoType IDs in aggregate mode
-let aggCounts: usize = 0;   // 24 * 4 bytes: unit counts per distinct type
+let aggTypes: usize = 0;    // SLOT_COUNT * 4 bytes: distinct TechnoType IDs in aggregate mode
+let aggCounts: usize = 0;   // SLOT_COUNT * 4 bytes: unit counts per distinct type
 
 let textLen: i32 = 0;
 
@@ -141,7 +145,7 @@ let nodeMultiCount: i64 = 0;
 // Caches (avoid rewriting unchanged node properties every frame).
 let cacheMode: i32 = -1;      // 0 = single, 1 = multi, 2 = hidden
 let cacheVisible: i32 = -1;   // single panel visibility
-let cacheArt: u32 = 0;
+let cacheSingleArt: u32 = 0;
 let cacheTitle: u32 = 0;
 let cacheCount: u32 = 0;
 let cacheSubtitle: u32 = 0;
@@ -274,8 +278,11 @@ function setArtCached(node: i64, cacheVal: u32): u32 {
 }
 
 /// Ask the engine for the sidebar build bar's exact portrait of `typePtr`.
-/// Writes `cameo:<TYPE>` into bufText and sets the node's Art if changed.
-function setTypeCameo(node: i64, cacheVal: u32, typePtr: usize, typeLen: i32): u32 {
+/// Writes `cameo:<TYPE>@<W>x<H>` into bufText so the engine scales the cameo to
+/// the node's rect (client image nodes otherwise draw at native pixel size).
+function setTypeCameo(
+  node: i64, cacheVal: u32, typePtr: usize, typeLen: i32, w: i64, h: i64
+): u32 {
   textLen = 0;
   emitStr("cameo:");
   for (let i: i32 = 0; i < typeLen; i++) {
@@ -283,6 +290,10 @@ function setTypeCameo(node: i64, cacheVal: u32, typePtr: usize, typeLen: i32): u
     if (b >= 97 && b <= 122) b -= 32;
     emitByte(b);
   }
+  emitByte(64); // '@'
+  emitNum(w);
+  emitByte(120); // 'x'
+  emitNum(h);
   return setArtCached(node, cacheVal);
 }
 
@@ -311,7 +322,7 @@ function setSlotVisible(slot: i32, visible: bool): void {
 /// node properties unconditionally (e.g. after the selection changes).
 function clearSlotCaches(): void {
   for (let i: i32 = 0; i < SLOT_COUNT * 4; i++) store<u32>(slotsCache + i * 4, 0);
-  cacheArt = 0;
+  cacheSingleArt = 0;
 }
 
 /// Switch a shown grid between per-unit HP bars and per-type "xN" labels.
@@ -367,6 +378,7 @@ function setArtLiteral(node: i64, name: string): void {
 function buildSinglePanel(): void {
   if (nodePanel != 0) return;
   // Semi-transparent grey plate with a 1px border, drawn at its native size.
+  // All coordinates are relative to the shared panel frame.
   nodePanel = registerSingle(place(KIND_IMAGE, PANEL_X, PANEL_Y, PANEL_WIDTH, PANEL_HEIGHT, 0), 0);
   if (nodePanel == 0) {
     textLen = 0;
@@ -375,43 +387,41 @@ function buildSinglePanel(): void {
     return;
   }
   setArtLiteral(nodePanel, "panel_bg.png");
-  nodeArt = registerSingle(place(KIND_IMAGE, 16, 104, 64, 52, 0), 1);
+  nodeArt = registerSingle(place(KIND_IMAGE, PANEL_X + 6, PANEL_Y + 64, SINGLE_ART_W, SINGLE_ART_H, 0), 1);
 
-  nodeTitle = registerSingle(place(KIND_TEXT, 82, 141, 120, 18, 0), 2);
-  nodeCount = registerSingle(place(KIND_TEXT, 204, 141, 58, 18, 0), 3);
-  nodeSubtitle = registerSingle(place(KIND_TEXT, 82, 123, 180, 18, 0), 4);
-  nodeStatsHp = registerSingle(place(KIND_TEXT, 82, 105, 180, 18, 0), 5);
-  nodeHpBar = registerSingle(place(KIND_BAR, 16, 92, 246, 8, 0), 6);
-  nodeStatsCombat = registerSingle(place(KIND_TEXT, 16, 70, 246, 20, 0), 7);
-  nodeStatsExtra = registerSingle(place(KIND_TEXT, 16, 50, 246, 20, 0), 8);
+  nodeTitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 101, 120, 18, 0), 2);
+  nodeCount = registerSingle(place(KIND_TEXT, PANEL_X + 194, PANEL_Y + 101, 58, 18, 0), 3);
+  nodeSubtitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 83, 180, 18, 0), 4);
+  nodeStatsHp = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 65, 180, 18, 0), 5);
+  nodeHpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 52, 246, 8, 0), 6);
+  nodeStatsCombat = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 30, 246, 20, 0), 7);
+  nodeStatsExtra = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 10, 246, 20, 0), 8);
   setSingleVisible(false);
 }
 
 function buildMultiPanel(): void {
   if (nodeMultiPanel != 0) return;
-  nodeMultiPanel = place(KIND_IMAGE, PANEL_X, PANEL_Y, MULTI_WIDTH, MULTI_HEIGHT, 0);
+  // Same frame and same backdrop texture as the single-unit panel.
+  nodeMultiPanel = place(KIND_IMAGE, PANEL_X, PANEL_Y, PANEL_WIDTH, PANEL_HEIGHT, 0);
   if (nodeMultiPanel == 0) return;
-  setArtLiteral(nodeMultiPanel, "panel_multi_bg.png");
-  nodeMultiCount = place(KIND_TEXT, PANEL_X + MULTI_WIDTH - 64, PANEL_Y + MULTI_HEIGHT - 18, 58, 18, 0);
+  setArtLiteral(nodeMultiPanel, "panel_bg.png");
+  // Count label right-aligned with the single panel's count label, above the grid.
+  nodeMultiCount = place(KIND_TEXT, PANEL_X + 186, PANEL_Y + 100, 66, 18, 0);
   client_set(nodeMultiPanel, P_VISIBLE, 0);
   client_set(nodeMultiCount, P_VISIBLE, 0);
 
   for (let i: i32 = 0; i < SLOT_COUNT; i++) {
     let col = i % MULTI_COLS;
     let row = i / MULTI_COLS;
-    let x = PANEL_X + 6 + <i64>col * SLOT_W;
+    let x = GRID_X + <i64>col * SLOT_W;
     // Row 0 is the top row (Hold=6: larger Y is higher on screen).
-    let y = PANEL_Y + <i64>(MULTI_ROWS - 1 - row) * SLOT_H + 10;
-    let artX = x + 3;
-    let artY = y + 18;
-    let barX = x + 3;
-    let barY = y + 10;
+    let y = GRID_Y + <i64>(MULTI_ROWS - 1 - row) * SLOT_H;
     let base = slotsBase + i * SLOT_NODES * 8;
-    let img = place(KIND_IMAGE, artX, artY, SLOT_ART_W, SLOT_ART_H, 0);
+    let img = place(KIND_IMAGE, x + 2, y + 8, SLOT_ART_W, SLOT_ART_H, 0);
     store<i64>(base, img);
     if (img == 0) continue;
-    store<i64>(base + 8, place(KIND_BAR, barX, barY, SLOT_BAR_W, SLOT_BAR_H, 0));
-    store<i64>(base + 16, place(KIND_TEXT, x + 3, y + 4, SLOT_BAR_W, 14, 0));
+    store<i64>(base + 8, place(KIND_BAR, x + 2, y + 4, SLOT_BAR_W, SLOT_BAR_H, 0));
+    store<i64>(base + 16, place(KIND_TEXT, x + 2, y, SLOT_BAR_W, 8, 0));
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
       client_set(load<i64>(base + k * 8), P_VISIBLE, 0);
     }
@@ -571,7 +581,7 @@ function renderSingle(unit: i64, count: i32): void {
   }
   cacheCount = setTextCached(nodeCount, cacheCount);
 
-  cacheArt = setTypeCameo(nodeArt, cacheArt, bufTmp, typeLen);
+  cacheSingleArt = setTypeCameo(nodeArt, cacheSingleArt, bufTmp, typeLen, SINGLE_ART_W, SINGLE_ART_H);
 
   // Subtitle: category, rank, type ID.
   textLen = 0;
@@ -713,7 +723,7 @@ function renderMulti(count: i32): void {
     let cArt = load<u32>(cacheOff + 8);
     let cFill = <i32>load<u32>(cacheOff + 12);
 
-    let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen);
+    let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen, SLOT_ART_W, SLOT_ART_H);
     if (hArt != cArt) store<u32>(cacheOff + 8, hArt);
 
     let percent = healthPercent(unit);
@@ -785,7 +795,7 @@ function renderAggregate(count: i32): void {
 
     let cacheOff = slotsCache + i * 16;
     let cArt = load<u32>(cacheOff + 8);
-    let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen);
+    let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen, SLOT_ART_W, SLOT_ART_H);
     if (hArt != cArt) store<u32>(cacheOff + 8, hArt);
 
     textLen = 0;
