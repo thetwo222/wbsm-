@@ -1,31 +1,16 @@
-diff --git a/crates/wasm-ext/abi/src/client.rs b/crates/wasm-ext/abi/src/client.rs
-index 4e0d31d..70b87c0 100644
---- a/crates/wasm-ext/abi/src/client.rs
-+++ b/crates/wasm-ext/abi/src/client.rs
-@@ -139,6 +139,10 @@ pub mod client_action {
-     /// Enters the native building placement for the own house's ready
-     /// building of TechnoType `id` (0.3.0).
-     pub const BEGIN_PLACEMENT: i32 = 9;
-+    /// VERA test hook: a player co-pilot asks for a batch of test units at a
-+    /// clicked cell. `target` is the cell; `text` is one `TYPE:XP:COUNT[:CARGO]`
-+    /// entry; queued as a `ModuleMessage` for the simulation.
-+    pub const TEST_SPAWN: i32 = 10;
- }
+diff --git a/crates/wasm-ext/abi/src/action_kinds.rs b/crates/wasm-ext/abi/src/action_kinds.rs
+index bc58aaf..05d8446 100644
+--- a/crates/wasm-ext/abi/src/action_kinds.rs
++++ b/crates/wasm-ext/abi/src/action_kinds.rs
+@@ -74,6 +74,8 @@ pub const ATOMIC_ACTIONS: &[&str] = &[
+     "SetFacing",
+     // RFC 0001 0.2.0: removes kept attached animations (1046)
+     "DetachAnim",
++    // VERA test hook: the mod's rules.wasm spawns a test unit (1047)
++    "TestSpawn",
+ ];
  
- /// Reference kinds the client adds (appendix "References"): bits 48..52.
-diff --git a/crates/wasm-ext/src/client_host.rs b/crates/wasm-ext/src/client_host.rs
-index a711803..39ab6d7 100644
---- a/crates/wasm-ext/src/client_host.rs
-+++ b/crates/wasm-ext/src/client_host.rs
-@@ -300,7 +300,7 @@ pub(crate) fn node_find(g: &mut dyn Guest, ptr: i32, len: i32, out: i32) -> R<i3
- /// and `extra` bytes copied out of module memory, both charged per byte. An
- /// unknown client action kind is invalid.
- pub(crate) fn action(g: &mut dyn Guest, kind: i32, target: i64, ptr: i32, len: i32) -> R<i32> {
--    if !(client_action::PLAY_SOUND..=client_action::BEGIN_PLACEMENT).contains(&kind) {
-+    if !(client_action::PLAY_SOUND..=client_action::TEST_SPAWN).contains(&kind) {
-         return Err(fail(
-             g,
-             Invalid(format!("unknown client action kind {kind}")),
+ /// An action kind's ID by name, ASCII case-insensitive.
 diff --git a/src/app/presentation/layout_parts.rs b/src/app/presentation/layout_parts.rs
 index 3c52101..dda72cb 100644
 --- a/src/app/presentation/layout_parts.rs
@@ -73,45 +58,6 @@ index 3c52101..dda72cb 100644
              lines: Vec::new(),
              disabled: false,
              node: false,
-diff --git a/src/app/ui_modules/local.rs b/src/app/ui_modules/local.rs
-index 8703a6a..1350b35 100644
---- a/src/app/ui_modules/local.rs
-+++ b/src/app/ui_modules/local.rs
-@@ -400,6 +400,34 @@ impl LocalState {
-                     Err(status) => status,
-                 }
-             }
-+            client_action::TEST_SPAWN => {
-+                // Only the player's own co-pilot (a separate ui.wasm installed
-+                // in Copilots/) may ask for the test units; deleting that file
-+                // removes the button and the capability together.
-+                if source != Source::Player
-+                    || self.playback
-+                    || view.viewer.spectator
-+                    || view.viewer.house == 0
-+                    || text.is_empty()
-+                    || text.len() > 80
-+                {
-+                    return Ok(Status::Refused);
-+                }
-+                let (x, y) = match cell(target)? {
-+                    Ok(cell) => cell,
-+                    Err(status) => return Ok(status),
-+                };
-+                let mut data = Vec::with_capacity(5 + 4 + text.len());
-+                data.extend_from_slice(crate::sim::world::test_spawn::TEST_SPAWN_MAGIC);
-+                data.extend_from_slice(&x.to_le_bytes());
-+                data.extend_from_slice(&y.to_le_bytes());
-+                data.extend_from_slice(text.as_bytes());
-+                effects.commands.push(QueuedClientCommand {
-+                    command: Command::ModuleMessage { source: 0, data },
-+                    order: None,
-+                });
-+                Status::Ok
-+            }
-             _ => return Err(Invalid(format!("no client action {kind}"))),
-         })
-     }
 diff --git a/src/app/ui_modules/paint.rs b/src/app/ui_modules/paint.rs
 index 547f493..7292a5e 100644
 --- a/src/app/ui_modules/paint.rs
@@ -585,6 +531,60 @@ index 7d9e2c0..49f4de5 100644
      /// Ares1003DB30/1003DB50. Both group labels and ordinary type IDs share
      /// one namespace; callers compare these keys case-insensitively.
      pub fn type_selection_key<'a>(&'a self, category: ObjectCategory, type_id: &'a str) -> &'a str {
+diff --git a/src/sim/ext_modules/actions.rs b/src/sim/ext_modules/actions.rs
+index 0993bcf..eee7745 100644
+--- a/src/sim/ext_modules/actions.rs
++++ b/src/sim/ext_modules/actions.rs
+@@ -183,9 +183,12 @@ pub const ATTACH_ROUTINE: i32 = 1043;
+ pub const DETACH_ROUTINE: i32 = 1044;
+ pub const SET_FACING: i32 = 1045;
+ pub const DETACH_ANIM: i32 = 1046;
++/// VERA test hook: the mod's `rules.wasm` spawns one test unit described by
++/// `text` (`TYPE:XP:COUNT[:PASSENGERS]`) at `target` (a cell) for `house`.
++pub const TEST_SPAWN: i32 = 1047;
+ pub const RAISE_EVENT: i32 = vera20k_wasm_ext::triggers::ACTION_RAISE_EVENT;
+ 
+-const ATOMIC: [i32; 37] = [
++const ATOMIC: [i32; 38] = [
+     FIRE_WEAPON,
+     LAUNCH_SUPER_WEAPON,
+     SPAWN_ANIM,
+@@ -222,6 +225,7 @@ const ATOMIC: [i32; 37] = [
+     DETACH_ROUTINE,
+     SET_FACING,
+     DETACH_ANIM,
++    TEST_SPAWN,
+     RAISE_EVENT,
+ ];
+ 
+@@ -839,6 +843,27 @@ impl Run<'_, '_, '_, '_> {
+                 Ok(0)
+             }
+             ADD_PASSENGER => self.add_passenger(target),
++            TEST_SPAWN => {
++                // Only the mod's own simulation module may use the test hook.
++                if self.ctx.source != ModuleSource::Mod {
++                    return status(Status::Refused);
++                }
++                let owner = self.house(self.params.house)?;
++                let (x, y) = self.cell(target)?;
++                let spec = self.ctx.text;
++                if spec.is_empty() || spec.len() > 80 {
++                    return status(Status::Refused);
++                }
++                self.sim.apply_test_spawn(
++                    owner,
++                    x,
++                    y,
++                    spec,
++                    self.ctx.rules,
++                    self.ctx.frame_effects,
++                );
++                Ok(0)
++            }
+             SET_SCORE | ADD_SCORE => {
+                 let owner = self.house(target)?;
+                 let score = self.value_i32("score")?;
 diff --git a/src/sim/ext_modules/client_reads.rs b/src/sim/ext_modules/client_reads.rs
 index 783b34e..e13097d 100644
 --- a/src/sim/ext_modules/client_reads.rs
@@ -639,17 +639,17 @@ index 37268d6..01ad689 100644
  #[cfg(any(test, feature = "test-support"))]
 diff --git a/src/sim/world/test_spawn.rs b/src/sim/world/test_spawn.rs
 new file mode 100644
-index 0000000..ad56345
+index 0000000..09024d2
 --- /dev/null
 +++ b/src/sim/world/test_spawn.rs
-@@ -0,0 +1,240 @@
-+//! VERA's test-unit spawn hook. A player co-pilot's `TEST_SPAWN` client action
-+//! arrives as a `ModuleMessage` carrying [`TEST_SPAWN_MAGIC`], a target cell
-+//! and one `TYPE:XP:COUNT[:PASSENGERS]` entry. It spawns a small batch of
-+//! units (with their experience and, when listed, passengers) right in the
-+//! simulation, so ranks, cargo and replay state stay authoritative. Deleting
-+//! the copilot wasm removes the only caller; ordinary rules/commands are
-+//! untouched.
+@@ -0,0 +1,229 @@
++//! VERA's test-unit spawn hook. The mod's `rules.wasm` receives a `~VTS1`
++//! message from `ui.wasm` and calls the `TestSpawn` atomic action (1047) once
++//! per `TYPE:XP:COUNT[:PASSENGERS]` entry. It spawns a small batch of units
++//! (with their experience and, when listed, passengers) right in the
++//! simulation, so ranks, cargo and replay state stay authoritative. Removing
++//! the button from `ui.wasm` and `rules.wasm` removes the only callers;
++//! ordinary rules/commands are untouched.
 +
 +use crate::map::cell_index::square_ring_cells;
 +use crate::rules::object_type::{ObjectCategory, ObjectType};
@@ -661,27 +661,16 @@ index 0000000..ad56345
 +use crate::sim::movement::locomotor::MovementLayer;
 +use crate::sim::world::{FrameEffects, Simulation, UninitContext};
 +
-+/// Prefix that marks a `ModuleMessage` as a test-spawn request instead of a
-+/// message for a rules Wasm module.
-+pub const TEST_SPAWN_MAGIC: &[u8] = b"~VTS1";
-+
 +impl Simulation {
-+    pub(crate) fn apply_test_spawn(
++    pub fn apply_test_spawn(
 +        &mut self,
 +        owner: InternedId,
-+        payload: &[u8],
++        x: u16,
++        y: u16,
++        spec: &str,
 +        rules: &RuleSet,
 +        effects: &mut FrameEffects<'_>,
 +    ) {
-+        if payload.len() < TEST_SPAWN_MAGIC.len() + 4 {
-+            return;
-+        }
-+        let rest = &payload[TEST_SPAWN_MAGIC.len()..];
-+        let x = u16::from_le_bytes([rest[0], rest[1]]);
-+        let y = u16::from_le_bytes([rest[2], rest[3]]);
-+        let Ok(spec) = std::str::from_utf8(&rest[4..]) else {
-+            return;
-+        };
 +        let Some((type_name, tail)) = spec.split_once(':') else {
 +            return;
 +        };
@@ -883,18 +872,3 @@ index 0000000..ad56345
 +        }
 +    }
 +}
-diff --git a/src/sim/world/world_commands.rs b/src/sim/world/world_commands.rs
-index b0961df..a6f72a5 100644
---- a/src/sim/world/world_commands.rs
-+++ b/src/sim/world/world_commands.rs
-@@ -1832,6 +1832,10 @@ impl Simulation {
-                 let Some(owner) = self.interner.key_id(command_owner) else {
-                     return Err(CommandRefusal::Other);
-                 };
-+                if *source == 0 && data.starts_with(super::test_spawn::TEST_SPAWN_MAGIC) {
-+                    self.apply_test_spawn(owner, data, rules, frame_effects);
-+                    return Ok(());
-+                }
-                 self.receive_ext_module_message(owner, *source, data)
-             }
-             Command::Destruct => {

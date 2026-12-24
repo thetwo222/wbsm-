@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Build the standalone `test_spawn.wasm` co-pilot from AssemblyScript.
+"""Build the mod's `rules.wasm` from AssemblyScript.
 
-Same VERA20K Wasm rules as the main panel: no `start` section, `__as_start`
-injected at the entry of each exported callback. In addition this module
-declares a `vera.delivery` area so it can receive `client_on_events`.
+No Wasm `start` section: asc exports `__as_start`, injected into every
+callback. `on_message` needs a `vera.delivery` area for its incoming bytes.
 """
 
 from __future__ import annotations
@@ -13,14 +12,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-RAW = ROOT / "test_spawn.raw.wasm"
-OUT = ROOT / "test_spawn.wasm"
+RAW = ROOT / "rules.raw.wasm"
+OUT = ROOT / "rules.wasm"
 
 sys.path.insert(0, str(ROOT.parent))
-from build import read_leb, write_leb, read_name, parse, exports_of  # noqa: E402
+from build import read_leb, write_leb, parse, exports_of  # noqa: E402
 
 DELIVERY_NAME = b"vera.delivery"
-# 32-byte ClientEventRecord + 256-byte MAX_NOTIFY_BYTES, 8-byte aligned.
 DELIVERY_OFFSET = 4096
 DELIVERY_BYTES = 288
 
@@ -32,7 +30,7 @@ def patch(b: bytes) -> bytes:
         if sid == 7:
             exports = exports_of(payload)
     start_idx = exports["__as_start"]
-    targets = {"client_init", "client_on_start", "client_on_events", "client_on_render"}
+    targets = {"vera_init", "on_message"}
     target_bodies = {exports[name] - imported_funcs for name in targets if name in exports}
 
     call_bytes = b"\x10" + write_leb(start_idx)

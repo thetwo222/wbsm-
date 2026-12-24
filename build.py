@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parent
 RAW = ROOT / "ui.raw.wasm"
 OUT = ROOT / "ui.wasm"
 
+DELIVERY_NAME = b"vera.delivery"
+DELIVERY_OFFSET = 4096
+DELIVERY_BYTES = 288
+
 
 def read_leb(b: bytes, i: int) -> tuple[int, int]:
     result = 0
@@ -101,7 +105,7 @@ def patch(b: bytes) -> bytes:
         if sid == 7:
             exports = exports_of(payload)
     start_idx = exports["__as_start"]
-    targets = {"client_init", "client_on_start", "client_on_render"}
+    targets = {"client_init", "client_on_start", "client_on_events", "client_on_render"}
     target_bodies = {exports[name] - imported_funcs for name in targets if name in exports}
 
     call_bytes = b"\x10" + write_leb(start_idx)
@@ -124,6 +128,13 @@ def patch(b: bytes) -> bytes:
                 bodies.append(write_leb(len(body)) + body)
             payload = write_leb(count) + b"".join(bodies)
         patched_sections.append(bytes([sid]) + write_leb(len(payload)) + payload)
+    delivery = (
+        b"\x01"
+        + DELIVERY_OFFSET.to_bytes(4, "little")
+        + DELIVERY_BYTES.to_bytes(4, "little")
+    )
+    custom = write_leb(len(DELIVERY_NAME)) + DELIVERY_NAME + delivery
+    patched_sections.append(b"\x00" + write_leb(len(custom)) + custom)
     return b"\x00asm\x01\x00\x00\x00" + b"".join(patched_sections)
 
 
