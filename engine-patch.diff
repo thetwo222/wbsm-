@@ -1,5 +1,111 @@
+diff --git a/crates/wasm-ext/abi/src/client.rs b/crates/wasm-ext/abi/src/client.rs
+index 4e0d31d..70b87c0 100644
+--- a/crates/wasm-ext/abi/src/client.rs
++++ b/crates/wasm-ext/abi/src/client.rs
+@@ -139,6 +139,10 @@ pub mod client_action {
+     /// Enters the native building placement for the own house's ready
+     /// building of TechnoType `id` (0.3.0).
+     pub const BEGIN_PLACEMENT: i32 = 9;
++    /// VERA test hook: a player co-pilot asks for a batch of test units at a
++    /// clicked cell. `target` is the cell; `text` is one `TYPE:XP:COUNT[:CARGO]`
++    /// entry; queued as a `ModuleMessage` for the simulation.
++    pub const TEST_SPAWN: i32 = 10;
+ }
+ 
+ /// Reference kinds the client adds (appendix "References"): bits 48..52.
+diff --git a/crates/wasm-ext/src/client_host.rs b/crates/wasm-ext/src/client_host.rs
+index a711803..39ab6d7 100644
+--- a/crates/wasm-ext/src/client_host.rs
++++ b/crates/wasm-ext/src/client_host.rs
+@@ -300,7 +300,7 @@ pub(crate) fn node_find(g: &mut dyn Guest, ptr: i32, len: i32, out: i32) -> R<i3
+ /// and `extra` bytes copied out of module memory, both charged per byte. An
+ /// unknown client action kind is invalid.
+ pub(crate) fn action(g: &mut dyn Guest, kind: i32, target: i64, ptr: i32, len: i32) -> R<i32> {
+-    if !(client_action::PLAY_SOUND..=client_action::BEGIN_PLACEMENT).contains(&kind) {
++    if !(client_action::PLAY_SOUND..=client_action::TEST_SPAWN).contains(&kind) {
+         return Err(fail(
+             g,
+             Invalid(format!("unknown client action kind {kind}")),
+diff --git a/src/app/presentation/layout_parts.rs b/src/app/presentation/layout_parts.rs
+index 3c52101..2ce2295 100644
+--- a/src/app/presentation/layout_parts.rs
++++ b/src/app/presentation/layout_parts.rs
+@@ -172,6 +172,8 @@ pub(crate) struct Placed {
+     pub hidden: bool,
+     /// A bar: how full, 0..=100.
+     pub fill: Option<i32>,
++    /// A bar's own colour, overriding the side's tint (a client node's `Tint`).
++    pub tint: Option<Rgba>,
+     /// A list: its lines, top to bottom.
+     pub lines: Vec<String>,
+     /// Drawn greyed out: a client module's button or list it disabled
+@@ -412,6 +414,7 @@ pub(crate) fn placed(
+                 ),
+                 hidden: written.is_some_and(Written::hidden),
+                 fill,
++                tint: None,
+                 lines,
+                 disabled: false,
+                 node: false,
+@@ -693,7 +696,8 @@ impl PartsHud {
+             let [x, y, width, height] = part.rect;
+             if let Some(fill) = part.fill {
+                 // A bar: a frame in `tint`, black inside, filled from the
+-                // left in `tint`.
++                // left in `tint`. A client node may set its own colour.
++                let tint = part.tint.unwrap_or(tint);
+                 self.fill(part.rect, tint);
+                 let inside = grown(part.rect, -1);
+                 self.fill(inside, black);
+@@ -873,6 +877,7 @@ mod tests {
+             group: false,
+             hidden: false,
+             fill: None,
++            tint: None,
+             lines: Vec::new(),
+             disabled: false,
+             node: false,
+diff --git a/src/app/ui_modules/local.rs b/src/app/ui_modules/local.rs
+index 8703a6a..1350b35 100644
+--- a/src/app/ui_modules/local.rs
++++ b/src/app/ui_modules/local.rs
+@@ -400,6 +400,34 @@ impl LocalState {
+                     Err(status) => status,
+                 }
+             }
++            client_action::TEST_SPAWN => {
++                // Only the player's own co-pilot (a separate ui.wasm installed
++                // in Copilots/) may ask for the test units; deleting that file
++                // removes the button and the capability together.
++                if source != Source::Player
++                    || self.playback
++                    || view.viewer.spectator
++                    || view.viewer.house == 0
++                    || text.is_empty()
++                    || text.len() > 80
++                {
++                    return Ok(Status::Refused);
++                }
++                let (x, y) = match cell(target)? {
++                    Ok(cell) => cell,
++                    Err(status) => return Ok(status),
++                };
++                let mut data = Vec::with_capacity(5 + 4 + text.len());
++                data.extend_from_slice(crate::sim::world::test_spawn::TEST_SPAWN_MAGIC);
++                data.extend_from_slice(&x.to_le_bytes());
++                data.extend_from_slice(&y.to_le_bytes());
++                data.extend_from_slice(text.as_bytes());
++                effects.commands.push(QueuedClientCommand {
++                    command: Command::ModuleMessage { source: 0, data },
++                    order: None,
++                });
++                Status::Ok
++            }
+             _ => return Err(Invalid(format!("no client action {kind}"))),
+         })
+     }
 diff --git a/src/app/ui_modules/paint.rs b/src/app/ui_modules/paint.rs
-index 547f493..3f9bce6 100644
+index 547f493..7292a5e 100644
 --- a/src/app/ui_modules/paint.rs
 +++ b/src/app/ui_modules/paint.rs
 @@ -255,13 +255,48 @@ pub(crate) fn build(
@@ -58,6 +164,70 @@ index 547f493..3f9bce6 100644
              // The side's archives are not known yet: looked for once they
              // are.
              None => ui.tree.requeue_art(named),
+@@ -391,6 +426,7 @@ fn node_part(
+         group: false,
+         hidden: false,
+         fill: None,
++        tint: None,
+         lines: Vec::new(),
+         disabled: !gui.enabled(node),
+         node: true,
+@@ -429,6 +465,11 @@ fn node_part(
+                 Ok(Some(Value::Int(fill))) => (*fill).clamp(0, 100),
+                 _ => 0,
+             });
++            if let Ok(Some(Value::Rgba(rgba))) = gui.get(node, Prop::Color)
++                && rgba.3 != 0
++            {
++                part.tint = Some(*rgba);
++            }
+         }
+         NodeKind::List => {
+             if let Ok(Some(Value::Items(items))) = gui.get(node, Prop::Items) {
+diff --git a/src/app/ui_modules/tree.rs b/src/app/ui_modules/tree.rs
+index ecbe0bd..ce43452 100644
+--- a/src/app/ui_modules/tree.rs
++++ b/src/app/ui_modules/tree.rs
+@@ -1104,6 +1104,13 @@ impl UiTree {
+                 Ok(Some(Value::Int(fill))) => i64::from(*fill),
+                 _ => 0,
+             },
++            // A bar's own colour (`0xRRGGBB`), -1 for the side's default.
++            NodeProp::Tint if record.kind == Kind::Bar => match gui.get(node, Prop::Color) {
++                Ok(Some(Value::Rgba(rgba))) if rgba.3 != 0 => {
++                    i64::from((u32::from(rgba.0) << 16) | (u32::from(rgba.1) << 8) | u32::from(rgba.2))
++                }
++                _ => -1,
++            },
+             NodeProp::ArtSpeed if record.plays_art() => i64::from(record.art_play.speed()),
+             NodeProp::ArtLoop if record.plays_art() => i64::from(record.art_play.looped()),
+             NodeProp::ArtFrames if record.plays_art() => art_name(gui, node)
+@@ -1286,6 +1293,25 @@ impl UiTree {
+             NodeProp::Fill if record.kind == Kind::Bar => {
+                 gui_set(gui, Prop::Fill, Value::Int(value.clamp(0, 100) as i32))
+             }
++            NodeProp::Tint if record.kind == Kind::Bar => {
++                if value == -1 {
++                    gui_set(gui, Prop::Color, Value::Rgba(vera20k_gui::Rgba(0, 0, 0, 0)))
++                } else {
++                    match u32::try_from(value) {
++                        Ok(rgb) if rgb <= 0xFF_FFFF => gui_set(
++                            gui,
++                            Prop::Color,
++                            Value::Rgba(vera20k_gui::Rgba(
++                                (rgb >> 16) as u8,
++                                (rgb >> 8) as u8,
++                                rgb as u8,
++                                255,
++                            )),
++                        ),
++                        _ => return Ok(Status::Refused),
++                    }
++                }
++            }
+             NodeProp::ArtSpeed if record.plays_art() => {
+                 record.art_play.set_speed(value, now);
+                 Status::Ok
 diff --git a/src/render/sidebar_cameo_atlas.rs b/src/render/sidebar_cameo_atlas.rs
 index bcce580..5ea863d 100644
 --- a/src/render/sidebar_cameo_atlas.rs
@@ -447,3 +617,276 @@ index 783b34e..e13097d 100644
                  || crate::sim::ext_modules::has_kind(rules, table, id)
          }
          TABLE_NODE_KIND => (node_kind::TEXT..=node_kind::BAR).contains(&id),
+diff --git a/src/sim/world/mod.rs b/src/sim/world/mod.rs
+index 37268d6..01ad689 100644
+--- a/src/sim/world/mod.rs
++++ b/src/sim/world/mod.rs
+@@ -290,6 +290,7 @@ pub use lifecycle_tests::common_raw_terrain_cell as common_raw_test_terrain_cell
+ mod overlay_explodes_tests;
+ #[cfg(all(test, tests_sim_world_t_z))]
+ mod team_entries_tests;
++pub mod test_spawn;
+ #[cfg(any(test, feature = "test-support"))]
+ pub mod test_hooks;
+ #[cfg(any(test, feature = "test-support"))]
+diff --git a/src/sim/world/test_spawn.rs b/src/sim/world/test_spawn.rs
+new file mode 100644
+index 0000000..ad56345
+--- /dev/null
++++ b/src/sim/world/test_spawn.rs
+@@ -0,0 +1,240 @@
++//! VERA's test-unit spawn hook. A player co-pilot's `TEST_SPAWN` client action
++//! arrives as a `ModuleMessage` carrying [`TEST_SPAWN_MAGIC`], a target cell
++//! and one `TYPE:XP:COUNT[:PASSENGERS]` entry. It spawns a small batch of
++//! units (with their experience and, when listed, passengers) right in the
++//! simulation, so ranks, cargo and replay state stay authoritative. Deleting
++//! the copilot wasm removes the only caller; ordinary rules/commands are
++//! untouched.
++
++use crate::map::cell_index::square_ring_cells;
++use crate::rules::object_type::{ObjectCategory, ObjectType};
++use crate::rules::ruleset::RuleSet;
++use crate::sim::cell_rect::{
++    CellPassabilityArgs, CellRef, cell_passability_map, check_cell_passability,
++};
++use crate::sim::intern::InternedId;
++use crate::sim::movement::locomotor::MovementLayer;
++use crate::sim::world::{FrameEffects, Simulation, UninitContext};
++
++/// Prefix that marks a `ModuleMessage` as a test-spawn request instead of a
++/// message for a rules Wasm module.
++pub const TEST_SPAWN_MAGIC: &[u8] = b"~VTS1";
++
++impl Simulation {
++    pub(crate) fn apply_test_spawn(
++        &mut self,
++        owner: InternedId,
++        payload: &[u8],
++        rules: &RuleSet,
++        effects: &mut FrameEffects<'_>,
++    ) {
++        if payload.len() < TEST_SPAWN_MAGIC.len() + 4 {
++            return;
++        }
++        let rest = &payload[TEST_SPAWN_MAGIC.len()..];
++        let x = u16::from_le_bytes([rest[0], rest[1]]);
++        let y = u16::from_le_bytes([rest[2], rest[3]]);
++        let Ok(spec) = std::str::from_utf8(&rest[4..]) else {
++            return;
++        };
++        let Some((type_name, tail)) = spec.split_once(':') else {
++            return;
++        };
++        let mut fields = tail.split(':');
++        let Some(xp) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
++            return;
++        };
++        let xp = xp.clamp(0, 200);
++        let count = fields
++            .next()
++            .and_then(|s| s.parse::<u16>().ok())
++            .unwrap_or(1)
++            .min(8);
++        let passengers: Vec<&str> = fields
++            .next()
++            .map(|s| s.split(',').filter(|part| !part.is_empty()).collect())
++            .unwrap_or_default();
++        let Some(object) = rules.object(type_name) else {
++            return;
++        };
++        let Some(bounds) = self.playfield_bounds() else {
++            return;
++        };
++        let type_id = self.interner.intern(type_name);
++        let passability = CellPassabilityArgs {
++            speed_type: object.speed_type,
++            ignore_infantry: false,
++            ignore_vehicles: false,
++            zone: None,
++            movement_zone: object.movement_zone,
++            level: None,
++            is_bridge: false,
++        };
++        let in_playfield = |cell: &crate::map::resolved_terrain::ResolvedTerrainCell| {
++            bounds.contains_height_aware_packed(
++                i32::from(cell.rx),
++                i32::from(cell.ry),
++                cell.level as i8,
++                cell.slope_type,
++            )
++        };
++        self.note_revision();
++        let center = (i32::from(x), i32::from(y));
++        let mut placed = 0;
++        for (cx, cy) in std::iter::once(center)
++            .chain((1..=14).flat_map(|r| square_ring_cells(center, r)))
++        {
++            let (Ok(rx), Ok(ry)) = (u16::try_from(cx), u16::try_from(cy)) else {
++                continue;
++            };
++            let Some(cell) = self
++                .map
++                .resolved_terrain
++                .as_ref()
++                .and_then(|terrain| terrain.cell(rx, ry))
++            else {
++                continue;
++            };
++            if !in_playfield(cell)
++                || cell.bridge_facts.has_structural_bridge()
++                || !self
++                    .occupancy()
++                    .is_empty_on_layer(rx, ry, MovementLayer::Ground)
++                || self.terrain_objects.cell_index().contains_key(&(rx, ry))
++                || self
++                    .map
++                    .overlay_grid
++                    .as_ref()
++                    .and_then(|grid| grid.cell(rx, ry).overlay_id)
++                    .is_some_and(|id| {
++                        rules
++                            .overlay_registry()
++                            .flags(id)
++                            .is_none_or(|flags| !flags.tiberium)
++                    })
++                || !check_cell_passability(
++                    &CellRef::Real(cell),
++                    passability,
++                    &cell_passability_map(
++                        &self.substrate.raw_cell_occupation,
++                        self.map.zone_grid.as_ref(),
++                        self.map.resolved_terrain.as_ref(),
++                        self.map.overlay_grid.as_ref(),
++                    ),
++                )
++                .admits()
++            {
++                continue;
++            }
++            let Some(id) = self.spawn_resolved_object_at_height(
++                object,
++                type_id,
++                owner,
++                rx,
++                ry,
++                0,
++                cell.level,
++                rules,
++                Some(rules.overlay_registry()),
++            ) else {
++                continue;
++            };
++            if !self.entities().is_live_on_map(id) {
++                continue;
++            }
++            if let Some(entity) = self.substrate.entities.get_mut(id) {
++                entity.veterancy.set_from_percent(xp);
++            }
++            if !passengers.is_empty() {
++                self.spawn_test_passengers(id, object, xp, &passengers, owner, rules, effects);
++            }
++            placed += 1;
++            if placed == count {
++                break;
++            }
++        }
++    }
++
++    /// Fill a transport's hold with the listed infantry, using the same limbo
++    /// and `ares_abduct_into_hold` steps as `create_ares_initial_payload`, so
++    /// the client's `Transport=` query sees them as ordinary cargo.
++    fn spawn_test_passengers(
++        &mut self,
++        carrier: u64,
++        object: &ObjectType,
++        xp: i32,
++        passengers: &[&str],
++        owner: InternedId,
++        rules: &RuleSet,
++        effects: &mut FrameEffects<'_>,
++    ) {
++        let mut free_slots = object.passengers.wrapping_sub(
++            self.substrate
++                .entities
++                .get(carrier)
++                .map_or(0, |e| e.passenger_role().passenger_count() as i32),
++        );
++        if free_slots <= 0 {
++            return;
++        }
++        let Some(location) = self
++            .substrate
++            .entities
++            .get(carrier)
++            .map(|e| crate::sim::movement::ground_pose::position_world_coord(&e.position))
++        else {
++            return;
++        };
++        let open_topped = object.open_topped;
++        let mut context = UninitContext::new(rules).with_effects(effects);
++        for name in passengers {
++            if free_slots <= 0 {
++                break;
++            }
++            let Some(payload_type) = rules.object(name) else {
++                continue;
++            };
++            if payload_type.category != ObjectCategory::Infantry {
++                continue;
++            }
++            let Some(payload) = self.construct_resolved_object_limbo_at_height(
++                payload_type,
++                owner,
++                0,
++                0,
++                0,
++                0,
++                rules,
++                context.effects(),
++            ) else {
++                continue;
++            };
++            crate::sim::auto_death::register_auto_death(
++                &mut self.auto_death_objects,
++                &self.substrate.entities,
++                &self.interner,
++                rules,
++                payload,
++            );
++            if let Some(entity) = self.substrate.entities.get_mut(payload) {
++                entity.veterancy.set_from_percent(xp);
++            }
++            crate::sim::movement::ground_pose::foot_set_location(
++                &mut self.substrate.entities,
++                payload,
++                location,
++                rules,
++                &self.interner,
++            );
++            let _ = self.ares_abduct_into_hold(
++                payload,
++                carrier,
++                payload_type.size,
++                open_topped,
++                false,
++                context.reborrow(),
++            );
++            free_slots -= 1;
++        }
++    }
++}
+diff --git a/src/sim/world/world_commands.rs b/src/sim/world/world_commands.rs
+index b0961df..a6f72a5 100644
+--- a/src/sim/world/world_commands.rs
++++ b/src/sim/world/world_commands.rs
+@@ -1832,6 +1832,10 @@ impl Simulation {
+                 let Some(owner) = self.interner.key_id(command_owner) else {
+                     return Err(CommandRefusal::Other);
+                 };
++                if *source == 0 && data.starts_with(super::test_spawn::TEST_SPAWN_MAGIC) {
++                    self.apply_test_spawn(owner, data, rules, frame_effects);
++                    return Ok(());
++                }
+                 self.receive_ext_module_message(owner, *source, data)
+             }
+             Command::Destruct => {

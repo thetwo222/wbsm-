@@ -74,7 +74,10 @@ const P_HEIGHT: i32 = 93;
 const P_HOLD: i32 = 154;
 const P_VISIBLE: i32 = 156;
 const P_FILL: i32 = 163;
+const P_TINT: i32 = 166;
 const P_BACKDROP: i32 = 229;
+/// 0xFFD038: the yellow experience bar's colour (`Tint` on a Bar node).
+const XP_TINT: i64 = 0xFFD038;
 
 const KIND_TYPE: i64 = 1 << 48;
 const NAME_KIND_TECHNO_TYPE: i32 = 0;
@@ -104,7 +107,8 @@ const SLOT_ART_W: i64 = 36;
 const SLOT_ART_H: i64 = 24;
 const SLOT_BAR_W: i64 = 36;
 const SLOT_BAR_H: i64 = 3;
-const SLOT_NODES: i32 = 4; // cameo image, HP bar, qty text, rank badge
+const SLOT_XP_H: i64 = 2;
+const SLOT_NODES: i32 = 5; // cameo, HP bar, qty text, rank badge, XP bar
 const SLOT_CACHE_STRIDE: i32 = 20; // 5 u32 per slot
 const RANK_BADGE_W: i64 = 12;
 const RANK_BADGE_H: i64 = 10;
@@ -149,10 +153,12 @@ let nodeTitle: i64 = 0;
 let nodeCount: i64 = 0;
 let nodeSubtitle: i64 = 0;
 let nodeHpBar: i64 = 0;
+let nodeXpBar: i64 = 0;
+let nodeRankBadge: i64 = 0;
 let nodeStatsHp: i64 = 0;
 let nodeStatsCombat: i64 = 0;
 let nodeStatsExtra: i64 = 0;
-const SINGLE_NODES: i32 = 9 + PASS_SLOTS * 2;
+const SINGLE_NODES: i32 = 9 + PASS_SLOTS * 2 + 2; // + XP bar, rank badge
 
 // Multi-unit panel backdrop and count label.
 let nodeMultiPanel: i64 = 0;
@@ -166,6 +172,8 @@ let cacheTitle: u32 = 0;
 let cacheCount: u32 = 0;
 let cacheSubtitle: u32 = 0;
 let cacheFill: i32 = -1;
+let cacheXpFill: i32 = -1;
+let cacheSingleBadge: u32 = 0;
 let cacheHp: u32 = 0;
 let cacheCombat: u32 = 0;
 let cacheExtra: u32 = 0;
@@ -365,6 +373,7 @@ function setSlotVisible(slot: i32, visible: bool): void {
   client_set(slotNode(slot, 1), P_VISIBLE, visible && !cacheAggregate ? 1 : 0);
   client_set(slotNode(slot, 2), P_VISIBLE, visible && cacheAggregate ? 1 : 0);
   client_set(slotNode(slot, 3), P_VISIBLE, 0);
+  client_set(slotNode(slot, 4), P_VISIBLE, visible && !cacheAggregate ? 1 : 0);
 }
 
 /// Clear every cameo / bar / quantity / badge / passenger cache so the next
@@ -373,6 +382,9 @@ function clearSlotCaches(): void {
   for (let i: i32 = 0; i < SLOT_COUNT * 5; i++) store<u32>(slotsCache + i * 4, 0);
   for (let i: i32 = 0; i < PASS_SLOTS * 2; i++) store<u32>(passCache + i * 4, 0);
   cacheSingleArt = 0;
+  cacheSingleBadge = 0;
+  cacheFill = -1;
+  cacheXpFill = -1;
 }
 
 /// Switch a shown grid between per-unit HP bars and per-type "xN" labels.
@@ -384,6 +396,7 @@ function setAggregate(agg: bool): void {
     client_set(slotNode(i, 1), P_VISIBLE, agg ? 0 : 1);
     client_set(slotNode(i, 2), P_VISIBLE, agg ? 1 : 0);
     client_set(slotNode(i, 3), P_VISIBLE, 0);
+    client_set(slotNode(i, 4), P_VISIBLE, agg ? 0 : 1);
   }
 }
 
@@ -444,7 +457,7 @@ function buildSinglePanel(): void {
   nodeCount = registerSingle(place(KIND_TEXT, PANEL_X + 194, PANEL_Y + 104, 58, 18, 0), 3);
   nodeSubtitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 86, 180, 18, 0), 4);
   nodeStatsHp = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 70, 180, 18, 0), 5);
-  nodeHpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 62, 246, 8, 0), 6);
+  nodeHpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 64, 246, 6, 0), 6);
   nodeStatsCombat = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 42, 246, 18, 0), 7);
   nodeStatsExtra = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 24, 246, 18, 0), 8);
   // Cargo cameo strip along the bottom, shown only for transports with cargo.
@@ -458,6 +471,14 @@ function buildSinglePanel(): void {
     registerSingle(img, 9 + i * 2);
     registerSingle(qty, 10 + i * 2);
   }
+  // Yellow experience bar directly under the HP bar, and the game's own
+  // veteran/elite insignia over the portrait's top-right corner.
+  nodeXpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 60, 246, 3, 0), 9 + PASS_SLOTS * 2);
+  client_set(nodeXpBar, P_TINT, XP_TINT);
+  nodeRankBadge = registerSingle(
+    place(KIND_IMAGE, PANEL_X + 56, PANEL_Y + 112, RANK_BADGE_W, RANK_BADGE_H, 0),
+    10 + PASS_SLOTS * 2
+  );
   setSingleVisible(false);
 }
 
@@ -486,6 +507,9 @@ function buildMultiPanel(): void {
     store<i64>(base + 16, place(KIND_TEXT, x + 2, y, SLOT_BAR_W, 8, 0));
     // Rank insignia over the cameo's top-right corner (created last = on top).
     store<i64>(base + 24, place(KIND_IMAGE, x + 28, y + 22, RANK_BADGE_W, RANK_BADGE_H, 0));
+    let xp = place(KIND_BAR, x + 2, y + 1, SLOT_BAR_W, SLOT_XP_H, 0);
+    client_set(xp, P_TINT, XP_TINT);
+    store<i64>(base + 32, xp);
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
       client_set(load<i64>(base + k * 8), P_VISIBLE, 0);
     }
@@ -601,6 +625,16 @@ function healthPercent(unit: i64): i32 {
   return percent;
 }
 
+/// The engine's `Experience` is in percent (100 = veteran, 200 = elite);
+/// map 0..200 onto a 0..100 bar so the yellow bar shows progress to elite.
+function experiencePercent(unit: i64): i32 {
+  let exp = getProp(unit, P_EXPERIENCE);
+  if (exp <= 0) return 0;
+  let percent = <i32>((exp + 1) / 2);
+  if (percent > 100) percent = 100;
+  return percent;
+}
+
 /// TechnoType ID of `unit`, written to `outPtr` (cap 64); returns its length.
 function typeNameOf(unit: i64, outPtr: usize): i32 {
   let tyId = <i32>getProp(unit, P_TYPE);
@@ -647,19 +681,32 @@ function renderSingle(unit: i64, count: i32): void {
 
   cacheSingleArt = setTypeCameo(nodeArt, cacheSingleArt, bufTmp, typeLen, SINGLE_ART_W, SINGLE_ART_H);
 
+  let rank = getProp(unit, P_RANK);
+  if (rank >= 1) {
+    let hBadge = setRankBadge(nodeRankBadge, cacheSingleBadge, unit, rank, RANK_BADGE_W, RANK_BADGE_H);
+    if (hBadge != cacheSingleBadge) cacheSingleBadge = hBadge;
+    client_set(nodeRankBadge, P_VISIBLE, 1);
+  } else {
+    client_set(nodeRankBadge, P_VISIBLE, 0);
+  }
+
   // Subtitle: category, rank, type ID.
   textLen = 0;
   emitStr(categoryName(getProp(unit, P_CATEGORY)));
   emitStr(" / ");
-  emitStr(rankName(getProp(unit, P_RANK)));
+  emitStr(rankName(rank));
   emitStr(" / ");
   for (let i: i32 = 0; i < typeLen; i++) emitByte(load<u8>(bufTmp + i));
   cacheSubtitle = setTextCached(nodeSubtitle, cacheSubtitle);
 
-  // Health bar and HP line.
+  // Health and yellow experience bars, and the HP line.
   let percent = healthPercent(unit);
   if (cacheFill != percent && client_set(nodeHpBar, P_FILL, <i64>percent) == 0) {
     cacheFill = percent;
+  }
+  let xpPercent = experiencePercent(unit);
+  if (cacheXpFill != xpPercent && client_set(nodeXpBar, P_FILL, <i64>xpPercent) == 0) {
+    cacheXpFill = xpPercent;
   }
 
   textLen = 0;
@@ -852,7 +899,8 @@ function renderMulti(count: i32): void {
     let cacheOff = slotsCache + i * SLOT_CACHE_STRIDE;
     let cArt = load<u32>(cacheOff);
     let cFill = <i32>load<u32>(cacheOff + 4);
-    let cBadge = load<u32>(cacheOff + 16);
+    let cBadge = load<u32>(cacheOff + 12);
+    let cXp = <i32>load<u32>(cacheOff + 16);
 
     let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen, SLOT_ART_W, SLOT_ART_H);
     if (hArt != cArt) store<u32>(cacheOff, hArt);
@@ -861,12 +909,16 @@ function renderMulti(count: i32): void {
     if (cFill != percent && client_set(slotNode(i, 1), P_FILL, <i64>percent) == 0) {
       store<u32>(cacheOff + 4, <u32>percent);
     }
+    let xpPercent = experiencePercent(unit);
+    if (cXp != xpPercent && client_set(slotNode(i, 4), P_FILL, <i64>xpPercent) == 0) {
+      store<u32>(cacheOff + 16, <u32>xpPercent);
+    }
 
     let rank = getProp(unit, P_RANK);
     let badge = slotNode(i, 3);
     if (rank >= 1) {
       let hBadge = setRankBadge(badge, cBadge, unit, rank, RANK_BADGE_W, RANK_BADGE_H);
-      if (hBadge != cBadge) store<u32>(cacheOff + 16, hBadge);
+      if (hBadge != cBadge) store<u32>(cacheOff + 12, hBadge);
       client_set(badge, P_VISIBLE, 1);
     } else {
       client_set(badge, P_VISIBLE, 0);

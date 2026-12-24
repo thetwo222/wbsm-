@@ -4,9 +4,10 @@ import fs from "node:fs";
 
 const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
 const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
-const P_RANK = 14, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
+const P_RANK = 14, P_EXPERIENCE = 15, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
-const P_VISIBLE = 156, P_FILL = 163, P_ART = 152, P_LABEL = 151;
+const P_VISIBLE = 156, P_FILL = 163, P_TINT = 166, P_ART = 152, P_LABEL = 151;
+const XP_TINT = 0xFFD038;
 const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
 const PANEL_X = 10, PANEL_Y = 40, PANEL_W = 260, PANEL_H = 124;
 
@@ -16,6 +17,7 @@ const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
                           [48, "GI"], [49, "MTNK"], [50, "GIICON"]]);
 const typeByRef = new Map();
 const rankByRef = new Map();
+const expByRef = new Map();
 const cargoByTransport = new Map(); // transport ref -> [passenger refs]
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
@@ -59,6 +61,7 @@ const imports = {
         [P_TYPE]: typeByRef.get(Number(ref)) ?? 45, [P_HEALTH]: hp, [P_STRENGTH]: 100,
         [P_HEALTH_PERCENT]: hp, [P_ARMOR]: 2, [P_PRIMARY_WEAPON]: 11,
         [P_RANK]: rankByRef.get(Number(ref)) ?? 0,
+        [P_EXPERIENCE]: expByRef.get(Number(ref)) ?? 0,
         [P_PASSENGER_COUNT]: (cargoByTransport.get(Number(ref)) ?? []).length,
       };
       if (!(prop in table)) return 1;
@@ -126,7 +129,9 @@ function render(refs) {
   const isVis = (n) => Number(n.props.get(P_VISIBLE)) === 1;
   const fills = [...nodes.entries()]
     .filter(([, n]) => n.kind === 7 && isVis(n) && n.props.has(P_FILL))
-    .map(([id, n]) => `${id}=${Number(n.props.get(P_FILL))}`);
+    .map(([id, n]) => `${id}=${Number(n.props.get(P_FILL))}${Number(n.props.get(P_TINT)) === XP_TINT ? "Y" : ""}`);
+  const yellowBars = [...nodes.entries()]
+    .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === XP_TINT);
   const qty = [...nodes.entries()]
     .filter(([, n]) => n.kind === 0 && isVis(n) && /^x\d+$/.test(n.props.get(P_LABEL) ?? ""))
     .map(([id, n]) => `${id}:${n.props.get(P_LABEL)}`);
@@ -171,9 +176,15 @@ function render(refs) {
     .map(([, n]) => n.props.get(P_ART));
   if (badges.length) console.log(`  rank badges=[${badges.join(", ")}]`);
   if (refs.length === 0 && visible.length !== 0) throw new Error("UI not hidden when no selection");
+  const wantYellow = refs.length === 0 || refs.length > 18 ? 0 : refs.length === 1 ? 1 : refs.length;
+  if (yellowBars.length !== wantYellow)
+    throw new Error(`yellow XP bars: got ${yellowBars.length}, want ${wantYellow}`);
   if (refs.length === 1) {
     if (!labels.some((l) => l.includes("装甲 钢板"))) throw new Error("armor name not shown");
     if (labels.some((l) => l.includes("装甲 2"))) throw new Error("numeric armor still shown");
+    const wantBadges = (rankByRef.get(refs[0]) ?? 0) >= 1 ? 1 : 0;
+    if (badges.length !== wantBadges)
+      throw new Error(`single rank badge: got ${badges.length}, want ${wantBadges}`);
   }
 }
 
@@ -225,5 +236,13 @@ const ranked = makeRefs([45, 46, 47, 48]);
 rankByRef.set(ranked[1], 1); // veteran
 rankByRef.set(ranked[2], 2); // elite
 render(ranked);                                         // 2 rank badges on 4 cameos
+expByRef.set(ranked[1], 100);
+expByRef.set(ranked[2], 200);
+render(ranked);                                         // 2 rank badges + yellow bars 50/100
 render(makeRefs(Array(19).fill(45)));                   // aggregate: no rank badges
 rankByRef.clear();
+expByRef.clear();
+render([5000]);                                         // single veteran + elite badges
+rankByRef.set(5000, 2);
+expByRef.set(5000, 180);
+render([5000]);
