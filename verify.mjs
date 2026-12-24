@@ -5,9 +5,11 @@ import fs from "node:fs";
 const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
 const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
 const P_RANK = 14, P_EXPERIENCE = 15, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
+const P_TRANSPORT_SPACE_LEFT = 20;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
 const P_VISIBLE = 156, P_FILL = 163, P_TINT = 166, P_ART = 152, P_LABEL = 151;
 const HP_TINT = 0x3CE63C, XP_TINT = 0xFFD038;
+const PIP_TINT = 0x86D8FF, PIP_EMPTY_TINT = 0x3A4650;
 const COL_LABEL = "\x01A6B2BD", COL_VALUE = "\x01F2F4EE", COL_ARMOR = "\x0186D8FF";
 function plain(s) { return (s ?? "").replace(/\x01[0-9A-Fa-f]{6}/g, ""); }
 const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
@@ -24,6 +26,7 @@ const cargoByTransport = new Map(); // transport ref -> [passenger refs]
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
 const log = [];
+let expectPips = null;
 const ARMOR_NAMES = ["none", "flak", "plate", "light", "medium", "heavy",
                      "wood", "steel", "concrete", "special_1", "special_2"];
 
@@ -65,6 +68,8 @@ const imports = {
         [P_RANK]: rankByRef.get(Number(ref)) ?? 0,
         [P_EXPERIENCE]: expByRef.get(Number(ref)) ?? 0,
         [P_PASSENGER_COUNT]: (cargoByTransport.get(Number(ref)) ?? []).length,
+        [P_TRANSPORT_SPACE_LEFT]: cargoByTransport.has(Number(ref))
+          ? 5 - (cargoByTransport.get(Number(ref)) ?? []).length : -1,
       };
       if (!(prop in table)) return 1;
       putI64(mem, out, table[prop]);
@@ -136,6 +141,12 @@ function render(refs) {
     .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === XP_TINT);
   const greenBars = [...nodes.entries()]
     .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === HP_TINT);
+  const pipFilled = [...nodes.values()]
+    .filter((n) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === PIP_TINT).length;
+  const pipEmpty = [...nodes.values()]
+    .filter((n) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === PIP_EMPTY_TINT).length;
+  if (expectPips && (pipFilled !== expectPips[0] || pipEmpty !== expectPips[1]))
+    throw new Error(`passenger pips: got ${pipFilled}/${pipEmpty}, want ${expectPips}`);
   const qty = [...nodes.entries()]
     .filter(([, n]) => n.kind === 0 && isVis(n) && /^x\d+$/.test(plain(n.props.get(P_LABEL))))
     .map(([id, n]) => `${id}:${plain(n.props.get(P_LABEL))}`);
@@ -259,6 +270,19 @@ render([5000]);                                         // single veteran + elit
 rankByRef.set(5000, 2);
 expByRef.set(5000, 180);
 render([5000]);
+
+console.log("== multi-selection passenger pips ==");
+cargoByTransport.clear();
+const transports = makeRefs([49, 49, 45, 49]); // two loaded transports, one plain unit
+cargoByTransport.set(transports[0], [6001, 6002, 6003]); // 3/5
+cargoByTransport.set(transports[1], [6004]);             // 1/5
+expectPips = [4, 6];
+render(transports);                                      // 4 filled + 6 empty squares
+expectPips = [0, 0];
+render(makeRefs([...Array(18).fill(49), ...Array(3).fill(45)])); // aggregate: no pips
+cargoByTransport.clear();
+render(transports);                                      // cargo unloaded: pips gone
+expectPips = null;
 
 console.log("== no test-spawn button / message hook ==");
 if (bytes.includes(Buffer.from("vera.delivery")))

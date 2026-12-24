@@ -57,6 +57,7 @@ const P_AMMO: i32 = 16;
 const P_TRANSPORT: i32 = 18;
 const P_STORAGE: i32 = 17;
 const P_PASSENGER_COUNT: i32 = 19;
+const P_TRANSPORT_SPACE_LEFT: i32 = 20;
 const P_ARMOR: i32 = 29;
 const P_PRIMARY_WEAPON: i32 = 50;
 const P_SELECTED: i32 = 31;
@@ -113,12 +114,25 @@ const SLOT_H: i64 = 32;
 // Near the sidebar cameo's own 60x48 (5:4) proportion so aspect-preserving
 // scaling wastes almost no space and never squashes the portrait.
 const SLOT_ART_W: i64 = 36;
-const SLOT_ART_H: i64 = 24;
+const SLOT_ART_H: i64 = 22;
+const SLOT_ART_Y_OFF: i64 = 10;
 const SLOT_BAR_W: i64 = 36;
 const SLOT_BAR_H: i64 = 3;
+const SLOT_BAR_Y_OFF: i64 = 5;
 const SLOT_XP_H: i64 = 2;
-const SLOT_NODES: i32 = 5; // cameo, HP bar, qty text, rank badge, XP bar
-const SLOT_CACHE_STRIDE: i32 = 20; // 5 u32 per slot
+const SLOT_XP_Y_OFF: i64 = 8;
+// Transport passenger pips: a row of small squares below each slot's bars,
+// filled for loaded passengers and dim for remaining capacity. Bars with their
+// own `Tint` draw as frameless fills, so this needs no engine change.
+const SLOT_PIP_COUNT: i32 = 8;
+const SLOT_PIP_W: i64 = 3;
+const SLOT_PIP_H: i64 = 3;
+const SLOT_PIP_GAP: i64 = 1;
+const SLOT_PIP_Y_OFF: i64 = 1;
+const PIP_TINT: i64 = 0x86D8FF;
+const PIP_EMPTY_TINT: i64 = 0x3A4650;
+const SLOT_NODES: i32 = 5 + SLOT_PIP_COUNT; // cameo, HP, qty, rank, XP, pips
+const SLOT_CACHE_STRIDE: i32 = 28; // 5 u32 + 8 u8 pip states
 const RANK_BADGE_W: i64 = 12;
 const RANK_BADGE_H: i64 = 10;
 const SINGLE_ART_W: i64 = 64;
@@ -385,6 +399,14 @@ function slotNode(slot: i32, which: i32): i64 {
   return load<i64>(slotsBase + (slot * SLOT_NODES + which) * 8);
 }
 
+function hideSlotPips(slot: i32): void {
+  let pipOff = slotsCache + slot * SLOT_CACHE_STRIDE + 20;
+  for (let k: i32 = 0; k < SLOT_PIP_COUNT; k++) {
+    client_set(slotNode(slot, 5 + k), P_VISIBLE, 0);
+    store<u8>(pipOff + k, 0);
+  }
+}
+
 function setSlotVisible(slot: i32, visible: bool): void {
   let v: i64 = visible ? 1 : 0;
   client_set(slotNode(slot, 0), P_VISIBLE, v);
@@ -392,12 +414,13 @@ function setSlotVisible(slot: i32, visible: bool): void {
   client_set(slotNode(slot, 2), P_VISIBLE, visible && cacheAggregate ? 1 : 0);
   client_set(slotNode(slot, 3), P_VISIBLE, 0);
   client_set(slotNode(slot, 4), P_VISIBLE, visible && !cacheAggregate ? 1 : 0);
+  hideSlotPips(slot);
 }
 
 /// Clear every cameo / bar / quantity / badge / passenger cache so the next
 /// render rewrites all node properties unconditionally (selection changed).
 function clearSlotCaches(): void {
-  for (let i: i32 = 0; i < SLOT_COUNT * 5; i++) store<u32>(slotsCache + i * 4, 0);
+  for (let i: i32 = 0; i < SLOT_COUNT * SLOT_CACHE_STRIDE; i++) store<u8>(slotsCache + i, 0);
   for (let i: i32 = 0; i < PASS_SLOTS * 2; i++) store<u32>(passCache + i * 4, 0);
   cacheSingleArt = 0;
   cacheSingleBadge = 0;
@@ -415,6 +438,7 @@ function setAggregate(agg: bool): void {
     client_set(slotNode(i, 2), P_VISIBLE, agg ? 1 : 0);
     client_set(slotNode(i, 3), P_VISIBLE, 0);
     client_set(slotNode(i, 4), P_VISIBLE, agg ? 0 : 1);
+    hideSlotPips(i);
   }
 }
 
@@ -519,18 +543,27 @@ function buildMultiPanel(): void {
     // Row 0 is the top row (Hold=6: larger Y is higher on screen).
     let y = GRID_Y + <i64>(MULTI_ROWS - 1 - row) * SLOT_H;
     let base = slotsBase + i * SLOT_NODES * 8;
-    let img = place(KIND_IMAGE, x + 2, y + 8, SLOT_ART_W, SLOT_ART_H, 0);
+    let img = place(KIND_IMAGE, x + 2, y + SLOT_ART_Y_OFF, SLOT_ART_W, SLOT_ART_H, 0);
     store<i64>(base, img);
     if (img == 0) continue;
-    let hp = place(KIND_BAR, x + 2, y + 4, SLOT_BAR_W, SLOT_BAR_H, 0);
+    let hp = place(KIND_BAR, x + 2, y + SLOT_BAR_Y_OFF, SLOT_BAR_W, SLOT_BAR_H, 0);
     client_set(hp, P_TINT, HP_TINT);
     store<i64>(base + 8, hp);
     store<i64>(base + 16, place(KIND_TEXT, x + 2, y, SLOT_BAR_W, 8, 0));
     // Rank insignia over the cameo's top-right corner (created last = on top).
     store<i64>(base + 24, place(KIND_IMAGE, x + 28, y + 22, RANK_BADGE_W, RANK_BADGE_H, 0));
-    let xp = place(KIND_BAR, x + 2, y + 1, SLOT_BAR_W, SLOT_XP_H, 0);
+    let xp = place(KIND_BAR, x + 2, y + SLOT_XP_Y_OFF, SLOT_BAR_W, SLOT_XP_H, 0);
     client_set(xp, P_TINT, XP_TINT);
     store<i64>(base + 32, xp);
+    // Passenger pips below the bars, one square per capacity slot.
+    for (let k: i32 = 0; k < SLOT_PIP_COUNT; k++) {
+      let pip = place(KIND_BAR,
+        x + 2 + <i64>k * (SLOT_PIP_W + SLOT_PIP_GAP),
+        y + SLOT_PIP_Y_OFF, SLOT_PIP_W, SLOT_PIP_H, 0);
+      client_set(pip, P_TINT, PIP_EMPTY_TINT);
+      client_set(pip, P_FILL, 100);
+      store<i64>(base + (5 + k) * 8, pip);
+    }
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
       client_set(load<i64>(base + k * 8), P_VISIBLE, 0);
     }
@@ -932,6 +965,37 @@ function renderPassengers(unit: i64, total: i64): void {
   for (let i: i32 = 0; i < shown; i++) setPassVisible(i, true);
 }
 
+/// Show passenger capacity as small squares below a transport's HP/XP bars:
+/// bright squares for loaded passengers, dim squares for the empty seats.
+/// Non-transports and transports without cargo show nothing.
+function renderSlotPips(slot: i32, unit: i64, cacheOff: usize): void {
+  let loaded = getProp(unit, P_PASSENGER_COUNT);
+  let left = getProp(unit, P_TRANSPORT_SPACE_LEFT);
+  let pipOff = cacheOff + 20;
+  if (loaded <= 0 || loaded + left <= 0) {
+    hideSlotPips(slot);
+    return;
+  }
+  let capacity = loaded + left;
+  if (capacity > SLOT_PIP_COUNT) capacity = SLOT_PIP_COUNT;
+  for (let k: i32 = 0; k < SLOT_PIP_COUNT; k++) {
+    let node = slotNode(slot, 5 + k);
+    if (k >= capacity) {
+      if (load<u8>(pipOff + k) != 0) {
+        client_set(node, P_VISIBLE, 0);
+        store<u8>(pipOff + k, 0);
+      }
+      continue;
+    }
+    let want: u8 = k < loaded ? 2 : 1;
+    if (load<u8>(pipOff + k) != want) {
+      client_set(node, P_TINT, want == 2 ? PIP_TINT : PIP_EMPTY_TINT);
+      client_set(node, P_VISIBLE, 1);
+      store<u8>(pipOff + k, want);
+    }
+  }
+}
+
 // ----------------------------------------------------------- Multi render
 function renderMulti(count: i32): void {
   let shown = count < SLOT_COUNT ? count : SLOT_COUNT;
@@ -979,6 +1043,8 @@ function renderMulti(count: i32): void {
     } else {
       client_set(badge, P_VISIBLE, 0);
     }
+
+    renderSlotPips(i, unit, cacheOff);
   }
 }
 
