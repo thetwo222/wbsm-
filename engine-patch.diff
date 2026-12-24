@@ -27,3 +27,59 @@ index 92235fd..1f830ae 100644
                  Some(palette) => render_named(route, palette, &name),
                  None => [None, None],
              };
+diff --git a/src/sim/ext_modules/client_reads.rs b/src/sim/ext_modules/client_reads.rs
+index 783b34e..3f447e4 100644
+--- a/src/sim/ext_modules/client_reads.rs
++++ b/src/sim/ext_modules/client_reads.rs
+@@ -1054,23 +1054,43 @@ pub fn rules_get(
+     }
+     // An absent non-static section answers NotFound without touching dynamic
+     // script/house lists, avoiding both wasted work and list-membership oracles.
+-    let Some(ini_section) = ini.section(section) else {
+-        return Ok((None, Status::Ok));
+-    };
+-    if is_static_hidden_section(&ini_section.name) {
+-        return Ok((None, Status::Refused));
++    let ini_section = ini.section(section);
++    if let Some(sec) = ini_section {
++        if is_static_hidden_section(&sec.name) {
++            return Ok((None, Status::Refused));
++        }
+     }
+     let dynamic_hidden = match view.rules_gate {
+-        Some(gate) => check_dynamic_gate(gate, section, &ini_section.name, key),
++        Some(gate) => check_dynamic_gate(gate, section, ini_section.map_or(section, |s| s.name.as_str()), key),
+         None => {
+             let gate = ClientRulesGate::from_ini(ini);
+-            check_dynamic_gate(&gate, section, &ini_section.name, key)
++            check_dynamic_gate(&gate, section, ini_section.map_or(section, |s| s.name.as_str()), key)
+         }
+     };
+     if dynamic_hidden {
+         return Ok((None, Status::Refused));
+     }
+-    Ok((ini_section.raw_value(key).map(str::to_owned), Status::Ok))
++    // VERA extension: `[<TechnoType>] Cameo=` resolves from the same art data
++    // the sidebar build bar uses (rules Image= inheritance -> artmd.ini
++    // Cameo= -> none). This lets a client ui.wasm read every unit's cameo
++    // live with no baked artmd.ini table, so new mod units need no rebuild.
++    if key.eq_ignore_ascii_case("Cameo") {
++        let rules_image = ini_section
++            .and_then(|s| s.raw_value("Image"))
++            .unwrap_or_default();
++        if let Some(cameo) = view
++            .runtime
++            .resources
++            .rules
++            .art()
++            .resolve_declared_cameo_id(section, rules_image)
++        {
++            // Return the exact file the sidebar loads, so the client module
++            // need not assume any `ICON.SHP` naming convention.
++            return Ok((Some(format!("{cameo}.SHP")), Status::Ok));
++        }
++    }
++    Ok((ini_section.and_then(|s| s.raw_value(key).map(str::to_owned)), Status::Ok))
+ }
+ 
+ fn is_static_hidden_section(section: &str) -> bool {

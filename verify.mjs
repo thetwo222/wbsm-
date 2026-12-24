@@ -10,6 +10,17 @@ let selectionRefs = [];
 let currentType = "GAPOWR";
 const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
                           [48, "GI"], [49, "MTNK"], [50, "GIICON"]]);
+// Simulates the engine's artmd.ini + rules Image= resolution, which the
+// patched client_rules_get([<Type>], "Cameo") exposes as "<NAME>.SHP".
+const cameoByType = new Map([
+  ["GAPOWR", "POWERICON.SHP"], ["E1", "E1ICON.SHP"], ["GAPILL", "PILLICON.SHP"],
+  ["GI", "GIICON.SHP"], ["MTNK", "MTNKICON.SHP"], ["GAPILE", "BRRKICON.SHP"],
+  ["GAOREP", "GOREP.SHP"], ["YACNST", "YCONICON.SHP"], ["GACNST", null],
+  ["NAPOWR", "POWERICON.SHP"], ["GAWEAP", "WEAPICON.SHP"],
+  ["NATBNK", "TBNKICON.SHP"], ["GARADR", "RADRICON.SHP"],
+  ["NAPSYB", "PSYBICON.SHP"], ["APOC", "APOCICON.SHP"],
+]);
+let cameoQueries = 0;
 const typeByRef = new Map();
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
@@ -36,10 +47,15 @@ const imports = {
     },
     client_rules_get(sec, secLen, key, keyLen, out, cap, lenOut) {
       const k = str(mem, key, keyLen);
+      const secName = str(mem, sec, secLen);
       let s = "";
-      if (k === "UIName") s = "Name:" + currentType;
+      if (k === "UIName") s = "Name:" + secName;
       else if (k === "Image") s = "XX";
-      else return 1; // Cameo= lives in artmd.ini, not exposed by client_rules_get
+      else if (k === "Cameo") {
+        cameoQueries++;
+        if (!cameoByType.has(secName)) return 1;
+        s = cameoByType.get(secName) ?? "";
+      } else return 1;
       putStr(mem, out, s); putI32(mem, lenOut, s.length); return 0;
     },
     client_get(ref, prop, out) {
@@ -103,15 +119,16 @@ function render(refs) {
     .map(([id, n]) => `${id}:${n.props.get(P_LABEL)}`);
   console.log(`selection=${refs.length} visibleNodes=${visible.length} visible=[${visible.join(", ")}]`);
   const arts = [...nodes.values()]
-    .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith("ICON.SHP") ? [n.props.get(P_ART)] : []));
+    .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith(".SHP") ? [n.props.get(P_ART)] : []));
   const bgs = [...nodes.values()]
     .flatMap((n) => (n.props.get(P_ART) && n.props.get(P_ART).endsWith(".png") ? [n.props.get(P_ART)] : []));
   console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] visible bars=[${fills.join(", ")}] qty=[${qty.join(", ")}]`);
   const slotArts = [...nodes.entries()]
-    .filter(([, n]) => isVis(n) && n.props.get(P_ART)?.endsWith("ICON.SHP"))
+    .filter(([, n]) => isVis(n) && n.props.get(P_ART)?.endsWith(".SHP"))
     .map(([id, n]) => `${id}:${n.props.get(P_ART)}`);
-  console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] logs=[${log.join(" | ")}]`);
+  console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] cameoQueries=${cameoQueries} logs=[${log.join(" | ")}]`);
   log.length = 0;
+  cameoQueries = 0;
 }
 
 render([]);
@@ -119,9 +136,10 @@ render([1]);
 render([1, 2, 3, 4]);
 render([]);
 render([5]);
-for (const t of ["GAPILE", "YACNST", "GACNST", "NAPOWR", "GAWEAP",
+for (const t of ["GAPILE", "GAOREP", "YACNST", "GACNST", "NAPOWR", "GAWEAP",
                  "GAPILL", "NATBNK", "GARADR", "NAPSYB", "E1", "MTNK", "APOC"]) {
   currentType = t;
+  typeById.set(45, t);
   console.log(`-- type=${t}`);
   render([1]);
 }
