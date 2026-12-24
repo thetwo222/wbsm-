@@ -4,6 +4,7 @@ import fs from "node:fs";
 
 const bytes = fs.readFileSync(new URL("./ui.wasm", import.meta.url));
 const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
+const P_RANK = 14, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
 const P_VISIBLE = 156, P_FILL = 163, P_ART = 152, P_LABEL = 151;
 const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
@@ -14,6 +15,8 @@ let currentType = "GAPOWR";
 const typeById = new Map([[45, "GAPOWR"], [46, "E1"], [47, "GAPILL"],
                           [48, "GI"], [49, "MTNK"], [50, "GIICON"]]);
 const typeByRef = new Map();
+const rankByRef = new Map();
+const cargoByTransport = new Map(); // transport ref -> [passenger refs]
 let nextNode = 1;
 const nodes = new Map(); // node -> { kind, props: Map<prop, value> }
 const log = [];
@@ -55,6 +58,8 @@ const imports = {
       const table = {
         [P_TYPE]: typeByRef.get(Number(ref)) ?? 45, [P_HEALTH]: hp, [P_STRENGTH]: 100,
         [P_HEALTH_PERCENT]: hp, [P_ARMOR]: 2, [P_PRIMARY_WEAPON]: 11,
+        [P_RANK]: rankByRef.get(Number(ref)) ?? 0,
+        [P_PASSENGER_COUNT]: (cargoByTransport.get(Number(ref)) ?? []).length,
       };
       if (!(prop in table)) return 1;
       putI64(mem, out, table[prop]);
@@ -73,12 +78,23 @@ const imports = {
       return 0;
     },
     client_find(query, len, out, cap, res) {
-      const after = Number(new DataView(mem.buffer).getBigInt64(query + 48, true));
-      const slice = selectionRefs.slice(after, after + cap);
+      const view = new DataView(mem.buffer);
+      const after = Number(view.getBigInt64(query + 48, true));
+      const clauses = view.getInt32(query + 56, true);
+      let cargo = null;
+      for (let c = 0; c < clauses; c++) {
+        const off = query + 64 + c * 16;
+        if (view.getInt32(off + 4, true) === P_TRANSPORT) {
+          cargo = cargoByTransport.get(Number(view.getBigInt64(off + 8, true))) ?? [];
+          break;
+        }
+      }
+      const list = cargo ?? selectionRefs;
+      const slice = list.slice(after, after + cap);
       for (let i = 0; i < slice.length; i++) putI64(mem, out + i * 8, slice[i]);
       putI32(mem, res, slice.length);
       const next = after + slice.length;
-      putI64(mem, res + 8, next < selectionRefs.length ? next : 0);
+      putI64(mem, res + 8, next < list.length ? next : 0);
       return 0;
     },
     client_node_create(kind, parent, props, len, out) {
@@ -143,13 +159,17 @@ function render(refs) {
       if (art !== "panel_bg.png" || x !== PANEL_X || y !== PANEL_Y || w !== PANEL_W || h !== PANEL_H)
         throw new Error(`unexpected backdrop ${art} ${x},${y} ${w}x${h}`);
     }
-    if (art.startsWith("cameo:")) {
-      const m = /^cameo:[^@]+@(\d+)x(\d+)$/.exec(art);
-      if (!m) throw new Error(`cameo without explicit size: ${art}`);
+    if (art.startsWith("cameo:") || art.startsWith("rank:")) {
+      const m = /^(?:cameo|rank):[^@]+@(\d+)x(\d+)$/.exec(art);
+      if (!m) throw new Error(`art without explicit size: ${art}`);
       if (Number(m[1]) !== w || Number(m[2]) !== h)
-        throw new Error(`cameo size ${m[1]}x${m[2]} != node ${w}x${h}`);
+        throw new Error(`art size ${m[1]}x${m[2]} != node ${w}x${h}`);
     }
   }
+  const badges = [...nodes.entries()]
+    .filter(([, n]) => isVis(n) && (n.props.get(P_ART) ?? "").startsWith("rank:"))
+    .map(([, n]) => n.props.get(P_ART));
+  if (badges.length) console.log(`  rank badges=[${badges.join(", ")}]`);
   if (refs.length === 0 && visible.length !== 0) throw new Error("UI not hidden when no selection");
   if (refs.length === 1) {
     if (!labels.some((l) => l.includes("装甲 钢板"))) throw new Error("armor name not shown");
@@ -190,3 +210,20 @@ console.log("== infantry after power/tank ==");
 render(makeRefs([...Array(12).fill(45), ...Array(12).fill(49)])); // 12 GAPOWR + 12 MTNK
 render(makeRefs(Array(20).fill(48)));                   // 20 GI
 render(makeRefs(Array(20).fill(46)));                   // 20 E1
+
+console.log("== passenger cameos and rank insignia ==");
+cargoByTransport.clear();
+rankByRef.clear();
+typeByRef.set(5000, 49); // a transport
+const cargo = [6001, 6002, 6003, 6004, 6005];
+cargo.forEach((ref, i) => typeByRef.set(ref, i < 3 ? 46 : 47)); // 3 E1 + 2 GAPILL
+cargoByTransport.set(5000, cargo);
+render([5000]);                                         // single transport: cargo strip
+cargoByTransport.clear();
+render([5000]);                                         // cargo strip hidden again
+const ranked = makeRefs([45, 46, 47, 48]);
+rankByRef.set(ranked[1], 1); // veteran
+rankByRef.set(ranked[2], 2); // elite
+render(ranked);                                         // 2 rank badges on 4 cameos
+render(makeRefs(Array(19).fill(45)));                   // aggregate: no rank badges
+rankByRef.clear();

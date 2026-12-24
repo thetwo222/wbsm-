@@ -54,6 +54,7 @@ const P_Y: i32 = 7;
 const P_RANK: i32 = 14;
 const P_EXPERIENCE: i32 = 15;
 const P_AMMO: i32 = 16;
+const P_TRANSPORT: i32 = 18;
 const P_STORAGE: i32 = 17;
 const P_PASSENGER_COUNT: i32 = 19;
 const P_ARMOR: i32 = 29;
@@ -103,9 +104,18 @@ const SLOT_ART_W: i64 = 36;
 const SLOT_ART_H: i64 = 24;
 const SLOT_BAR_W: i64 = 36;
 const SLOT_BAR_H: i64 = 3;
-const SLOT_NODES: i32 = 3; // cameo image, HP bar, qty text
+const SLOT_NODES: i32 = 4; // cameo image, HP bar, qty text, rank badge
+const SLOT_CACHE_STRIDE: i32 = 20; // 5 u32 per slot
+const RANK_BADGE_W: i64 = 12;
+const RANK_BADGE_H: i64 = 10;
 const SINGLE_ART_W: i64 = 64;
 const SINGLE_ART_H: i64 = 52;
+// Single-unit passenger strip: up to 6 distinct cargo types, each a cameo
+// plus an "xN" count, in the bottom 20 px of the shared 260x124 frame.
+const PASS_SLOTS: i32 = 6;
+const PASS_ART_W: i64 = 24;
+const PASS_ART_H: i64 = 18;
+const PASS_QTY_W: i64 = 14;
 // Beyond this many units the grid cannot show one cameo + HP bar per unit;
 // switch to per-type "cameo xN" aggregation.
 const AGGREGATE_THRESHOLD: i32 = SLOT_COUNT;
@@ -120,9 +130,13 @@ let bufProps: usize = 0;    // 80 bytes: 5 PropValues
 let bufScratch: usize = 0;  // 64 bytes: scalar out / len_out / rules key
 let bufDigits: usize = 0;   // 24 bytes: decimal conversion scratch
 let bufUnits: usize = 0;    // SLOT_COUNT * 8 bytes: selected unit refs
-let slotsBase: usize = 0;   // SLOT_COUNT * 3 * 8 bytes: slot node handles
-let slotsCache: usize = 0;  // SLOT_COUNT * 4 * 4 bytes: art hash + bar fill / qty hash
+let slotsBase: usize = 0;   // SLOT_COUNT * SLOT_NODES * 8 bytes: slot node handles
+let slotsCache: usize = 0;  // SLOT_COUNT * SLOT_CACHE_STRIDE bytes: art / fill / qty / badge hashes
 let singleNodes: usize = 0; // SINGLE_NODES * 8 bytes
+let passNodes: usize = 0;   // PASS_SLOTS * 2 * 8 bytes: cameo + qty text
+let passCache: usize = 0;   // PASS_SLOTS * 2 * 4 bytes: art / qty hashes
+let passTypes: usize = 0;   // PASS_SLOTS * 4 bytes: distinct passenger TechnoType IDs
+let passCounts: usize = 0;  // PASS_SLOTS * 4 bytes: counts per distinct passenger type
 let aggTypes: usize = 0;    // SLOT_COUNT * 4 bytes: distinct TechnoType IDs in aggregate mode
 let aggCounts: usize = 0;   // SLOT_COUNT * 4 bytes: unit counts per distinct type
 
@@ -138,7 +152,7 @@ let nodeHpBar: i64 = 0;
 let nodeStatsHp: i64 = 0;
 let nodeStatsCombat: i64 = 0;
 let nodeStatsExtra: i64 = 0;
-const SINGLE_NODES: i32 = 9;
+const SINGLE_NODES: i32 = 9 + PASS_SLOTS * 2;
 
 // Multi-unit panel backdrop and count label.
 let nodeMultiPanel: i64 = 0;
@@ -172,8 +186,12 @@ function ensureBuffers(): void {
   bufDigits = heap.alloc(24);
   bufUnits = heap.alloc(SLOT_COUNT * 8);
   slotsBase = heap.alloc(SLOT_COUNT * SLOT_NODES * 8);
-  slotsCache = heap.alloc(SLOT_COUNT * 4 * 4);
+  slotsCache = heap.alloc(SLOT_COUNT * SLOT_CACHE_STRIDE);
   singleNodes = heap.alloc(SINGLE_NODES * 8);
+  passNodes = heap.alloc(PASS_SLOTS * 2 * 8);
+  passCache = heap.alloc(PASS_SLOTS * 2 * 4);
+  passTypes = heap.alloc(PASS_SLOTS * 4);
+  passCounts = heap.alloc(PASS_SLOTS * 4);
   aggTypes = heap.alloc(SLOT_COUNT * 4);
   aggCounts = heap.alloc(SLOT_COUNT * 4);
 }
@@ -299,6 +317,34 @@ function setTypeCameo(
   return setArtCached(node, cacheVal);
 }
 
+/// Ask the engine for the object's own veteran/elite insignia (PIPS.SHP or an
+/// Ares custom insignia). The rank token is part of the name so a promotion
+/// produces a new name and refreshes the cached picture.
+function setRankBadge(
+  node: i64, cacheVal: u32, unit: i64, rank: i64, w: i64, h: i64
+): u32 {
+  textLen = 0;
+  emitStr("rank:");
+  emitNum(unit);
+  emitByte(58); // ':'
+  emitNum(rank);
+  emitByte(64); // '@'
+  emitNum(w);
+  emitByte(120); // 'x'
+  emitNum(h);
+  return setArtCached(node, cacheVal);
+}
+
+function passNode(slot: i32, which: i32): i64 {
+  return load<i64>(passNodes + (slot * 2 + which) * 8);
+}
+
+function setPassVisible(slot: i32, visible: bool): void {
+  let v: i64 = visible ? 1 : 0;
+  client_set(passNode(slot, 0), P_VISIBLE, v);
+  client_set(passNode(slot, 1), P_VISIBLE, v);
+}
+
 function setSingleVisible(visible: bool): void {
   let want: i32 = visible ? 1 : 0;
   if (cacheVisible == want) return;
@@ -318,12 +364,14 @@ function setSlotVisible(slot: i32, visible: bool): void {
   client_set(slotNode(slot, 0), P_VISIBLE, v);
   client_set(slotNode(slot, 1), P_VISIBLE, visible && !cacheAggregate ? 1 : 0);
   client_set(slotNode(slot, 2), P_VISIBLE, visible && cacheAggregate ? 1 : 0);
+  client_set(slotNode(slot, 3), P_VISIBLE, 0);
 }
 
-/// Clear every cameo / bar / quantity cache so the next render rewrites all
-/// node properties unconditionally (e.g. after the selection changes).
+/// Clear every cameo / bar / quantity / badge / passenger cache so the next
+/// render rewrites all node properties unconditionally (selection changed).
 function clearSlotCaches(): void {
-  for (let i: i32 = 0; i < SLOT_COUNT * 4; i++) store<u32>(slotsCache + i * 4, 0);
+  for (let i: i32 = 0; i < SLOT_COUNT * 5; i++) store<u32>(slotsCache + i * 4, 0);
+  for (let i: i32 = 0; i < PASS_SLOTS * 2; i++) store<u32>(passCache + i * 4, 0);
   cacheSingleArt = 0;
 }
 
@@ -335,6 +383,7 @@ function setAggregate(agg: bool): void {
   for (let i: i32 = 0; i < cacheMultiShown; i++) {
     client_set(slotNode(i, 1), P_VISIBLE, agg ? 0 : 1);
     client_set(slotNode(i, 2), P_VISIBLE, agg ? 1 : 0);
+    client_set(slotNode(i, 3), P_VISIBLE, 0);
   }
 }
 
@@ -389,15 +438,26 @@ function buildSinglePanel(): void {
     return;
   }
   setArtLiteral(nodePanel, "panel_bg.png");
-  nodeArt = registerSingle(place(KIND_IMAGE, PANEL_X + 6, PANEL_Y + 64, SINGLE_ART_W, SINGLE_ART_H, 0), 1);
+  nodeArt = registerSingle(place(KIND_IMAGE, PANEL_X + 6, PANEL_Y + 72, SINGLE_ART_W, SINGLE_ART_H, 0), 1);
 
-  nodeTitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 101, 120, 18, 0), 2);
-  nodeCount = registerSingle(place(KIND_TEXT, PANEL_X + 194, PANEL_Y + 101, 58, 18, 0), 3);
-  nodeSubtitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 83, 180, 18, 0), 4);
-  nodeStatsHp = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 65, 180, 18, 0), 5);
-  nodeHpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 52, 246, 8, 0), 6);
-  nodeStatsCombat = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 30, 246, 20, 0), 7);
-  nodeStatsExtra = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 10, 246, 20, 0), 8);
+  nodeTitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 104, 120, 18, 0), 2);
+  nodeCount = registerSingle(place(KIND_TEXT, PANEL_X + 194, PANEL_Y + 104, 58, 18, 0), 3);
+  nodeSubtitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 86, 180, 18, 0), 4);
+  nodeStatsHp = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 70, 180, 18, 0), 5);
+  nodeHpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 62, 246, 8, 0), 6);
+  nodeStatsCombat = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 42, 246, 18, 0), 7);
+  nodeStatsExtra = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 24, 246, 18, 0), 8);
+  // Cargo cameo strip along the bottom, shown only for transports with cargo.
+  for (let i: i32 = 0; i < PASS_SLOTS; i++) {
+    let x = PANEL_X + 6 + <i64>i * 40;
+    let img = place(KIND_IMAGE, x, PANEL_Y + 2, PASS_ART_W, PASS_ART_H, 0);
+    let qty = place(KIND_TEXT, x + 24, PANEL_Y + 6, PASS_QTY_W, 10, 0);
+    let base = passNodes + i * 2 * 8;
+    store<i64>(base, img);
+    store<i64>(base + 8, qty);
+    registerSingle(img, 9 + i * 2);
+    registerSingle(qty, 10 + i * 2);
+  }
   setSingleVisible(false);
 }
 
@@ -424,6 +484,8 @@ function buildMultiPanel(): void {
     if (img == 0) continue;
     store<i64>(base + 8, place(KIND_BAR, x + 2, y + 4, SLOT_BAR_W, SLOT_BAR_H, 0));
     store<i64>(base + 16, place(KIND_TEXT, x + 2, y, SLOT_BAR_W, 8, 0));
+    // Rank insignia over the cameo's top-right corner (created last = on top).
+    store<i64>(base + 24, place(KIND_IMAGE, x + 28, y + 22, RANK_BADGE_W, RANK_BADGE_H, 0));
     for (let k: i32 = 0; k < SLOT_NODES; k++) {
       client_set(load<i64>(base + k * 8), P_VISIBLE, 0);
     }
@@ -701,6 +763,72 @@ function renderSingle(unit: i64, count: i32): void {
     emitByte(37); // '%'
   }
   cacheExtra = setTextCached(nodeStatsExtra, cacheExtra);
+  renderPassengers(unit, passengers);
+}
+
+/// Show the transport's cargo as one cameo + "xN" per distinct passenger type
+/// (up to PASS_SLOTS), queried live with `Transport = <unit>` so any new mod
+/// passenger type appears automatically.
+function renderPassengers(unit: i64, total: i64): void {
+  if (total <= 0) {
+    for (let i: i32 = 0; i < PASS_SLOTS; i++) setPassVisible(i, false);
+    return;
+  }
+  let q = bufQuery;
+  initFindQuery();
+  store<i32>(q + 68, P_TRANSPORT);
+  store<i64>(q + 72, unit);
+  let distinct: i32 = 0;
+  let after: i64 = 0;
+  while (true) {
+    store<i64>(q + 48, after);
+    if (client_find(q, 80, bufOut, 64, bufOut + 512) != 0) break;
+    let n = load<i32>(bufOut + 512);
+    let next = load<i64>(bufOut + 520);
+    for (let i: i32 = 0; i < n; i++) {
+      let tyId = <i32>getProp(load<i64>(bufOut + i * 8), P_TYPE);
+      let idx = -1;
+      for (let k: i32 = 0; k < distinct; k++) {
+        if (<i32>load<u32>(passTypes + k * 4) == tyId) { idx = k; break; }
+      }
+      if (idx >= 0) {
+        store<u32>(passCounts + idx * 4, load<u32>(passCounts + idx * 4) + 1);
+      } else if (distinct < PASS_SLOTS) {
+        store<u32>(passTypes + distinct * 4, <u32>tyId);
+        store<u32>(passCounts + distinct * 4, 1);
+        distinct++;
+      } else {
+        let last = (PASS_SLOTS - 1) * 4;
+        store<u32>(passCounts + last, load<u32>(passCounts + last) + 1);
+      }
+    }
+    if (next == 0) break;
+    after = next;
+  }
+
+  let shown = distinct < PASS_SLOTS ? distinct : PASS_SLOTS;
+  for (let i: i32 = 0; i < shown; i++) {
+    let tyId = <i32>load<u32>(passTypes + i * 4);
+    store<i32>(bufScratch + 8, 0);
+    let typeLen = 0;
+    if (client_name_of(NAME_KIND_TECHNO_TYPE, tyId, bufTmp, 64, bufScratch + 8) == 0) {
+      let n = load<i32>(bufScratch + 8);
+      if (n > 0 && n <= 64) typeLen = n;
+    }
+    let cOff = passCache + i * 8;
+    let cArt = load<u32>(cOff);
+    let hArt = setTypeCameo(passNode(i, 0), cArt, bufTmp, typeLen, PASS_ART_W, PASS_ART_H);
+    if (hArt != cArt) store<u32>(cOff, hArt);
+
+    textLen = 0;
+    emitByte(120); // 'x'
+    emitNum(<i64>load<u32>(passCounts + i * 4));
+    let cQty = load<u32>(cOff + 4);
+    let hQty = setTextCached(passNode(i, 1), cQty);
+    if (hQty != cQty) store<u32>(cOff + 4, hQty);
+  }
+  for (let i: i32 = shown; i < PASS_SLOTS; i++) setPassVisible(i, false);
+  for (let i: i32 = 0; i < shown; i++) setPassVisible(i, true);
 }
 
 // ----------------------------------------------------------- Multi render
@@ -721,16 +849,27 @@ function renderMulti(count: i32): void {
   for (let i: i32 = 0; i < shown; i++) {
     let unit = load<i64>(bufUnits + i * 8);
     let typeLen = typeNameOf(unit, bufTmp);
-    let cacheOff = slotsCache + i * 16;
-    let cArt = load<u32>(cacheOff + 8);
-    let cFill = <i32>load<u32>(cacheOff + 12);
+    let cacheOff = slotsCache + i * SLOT_CACHE_STRIDE;
+    let cArt = load<u32>(cacheOff);
+    let cFill = <i32>load<u32>(cacheOff + 4);
+    let cBadge = load<u32>(cacheOff + 16);
 
     let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen, SLOT_ART_W, SLOT_ART_H);
-    if (hArt != cArt) store<u32>(cacheOff + 8, hArt);
+    if (hArt != cArt) store<u32>(cacheOff, hArt);
 
     let percent = healthPercent(unit);
     if (cFill != percent && client_set(slotNode(i, 1), P_FILL, <i64>percent) == 0) {
-      store<u32>(cacheOff + 12, <u32>percent);
+      store<u32>(cacheOff + 4, <u32>percent);
+    }
+
+    let rank = getProp(unit, P_RANK);
+    let badge = slotNode(i, 3);
+    if (rank >= 1) {
+      let hBadge = setRankBadge(badge, cBadge, unit, rank, RANK_BADGE_W, RANK_BADGE_H);
+      if (hBadge != cBadge) store<u32>(cacheOff + 16, hBadge);
+      client_set(badge, P_VISIBLE, 1);
+    } else {
+      client_set(badge, P_VISIBLE, 0);
     }
   }
 }
@@ -795,17 +934,17 @@ function renderAggregate(count: i32): void {
       if (n > 0 && n <= 64) typeLen = n;
     }
 
-    let cacheOff = slotsCache + i * 16;
-    let cArt = load<u32>(cacheOff + 8);
+    let cacheOff = slotsCache + i * SLOT_CACHE_STRIDE;
+    let cArt = load<u32>(cacheOff);
     let hArt = setTypeCameo(slotNode(i, 0), cArt, bufTmp, typeLen, SLOT_ART_W, SLOT_ART_H);
-    if (hArt != cArt) store<u32>(cacheOff + 8, hArt);
+    if (hArt != cArt) store<u32>(cacheOff, hArt);
 
     textLen = 0;
     emitByte(120); // 'x'
     emitNum(<i64>load<u32>(aggCounts + i * 4));
-    let cQty = load<u32>(cacheOff + 12);
+    let cQty = load<u32>(cacheOff + 4);
     let hQty = setTextCached(slotNode(i, 2), cQty);
-    if (hQty != cQty) store<u32>(cacheOff + 12, hQty);
+    if (hQty != cQty) store<u32>(cacheOff + 4, hQty);
   }
 }
 

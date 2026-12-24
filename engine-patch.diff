@@ -1,17 +1,65 @@
 diff --git a/src/app/ui_modules/paint.rs b/src/app/ui_modules/paint.rs
-index 547f493..43d6b0a 100644
+index 547f493..3f9bce6 100644
 --- a/src/app/ui_modules/paint.rs
 +++ b/src/app/ui_modules/paint.rs
-@@ -260,6 +260,7 @@ pub(crate) fn build(
-                 &renderer.batch_renderer,
-                 assets,
-                 source,
-+                rules,
-                 named,
-             ),
+@@ -255,13 +255,48 @@ pub(crate) fn build(
+                 .ask(&renderer.gpu, &renderer.batch_renderer, assets, files);
+         }
+         match source {
+-            Some(source) => ui.art.ask(
+-                &renderer.gpu,
+-                &renderer.batch_renderer,
+-                assets,
+-                source,
+-                named,
+-            ),
++            Some(source) => {
++                let rank_of = match_state.sim_runtime.presentation().map(|rt| {
++                    let sim = &rt.simulation;
++                    let rules = &rt.resources.rules;
++                    move |reference_id: u64| -> Option<
++                        crate::render::sidebar_cameo_atlas::ClientRank,
++                    > {
++                        use crate::sim::combat::veterancy::{raw_is_elite, raw_is_veteran};
++                        let entity = sim.entities().get(reference_id)?;
++                        let raw = entity.veterancy.raw();
++                        let rank: u8 = if raw_is_elite(raw) {
++                            2
++                        } else if raw_is_veteran(raw) {
++                            1
++                        } else {
++                            return None;
++                        };
++                        let insignia = sim
++                            .interner()
++                            .type_handle(entity.type_ref(), rules)
++                            .map(|handle| &rules.object_by_handle(handle).ares_insignia);
++                        let custom_shp = insignia.and_then(|i| {
++                            i.images[rank as usize].iter().rev().next().cloned()
++                        });
++                        let custom_frame = insignia.map_or(-1, |i| i.frames[rank as usize]);
++                        Some(crate::render::sidebar_cameo_atlas::ClientRank {
++                            rank,
++                            custom_shp,
++                            custom_frame,
++                        })
++                    }
++                });
++                ui.art.ask(
++                    &renderer.gpu,
++                    &renderer.batch_renderer,
++                    assets,
++                    source,
++                    rules,
++                    rank_of.as_ref().map(|f| f as &dyn Fn(u64) -> Option<crate::render::sidebar_cameo_atlas::ClientRank>),
++                    named,
++                )
++            }
              // The side's archives are not known yet: looked for once they
+             // are.
+             None => ui.tree.requeue_art(named),
 diff --git a/src/render/sidebar_cameo_atlas.rs b/src/render/sidebar_cameo_atlas.rs
-index bcce580..8a05645 100644
+index bcce580..5ea863d 100644
 --- a/src/render/sidebar_cameo_atlas.rs
 +++ b/src/render/sidebar_cameo_atlas.rs
 @@ -116,7 +116,7 @@ enum CameoKind {
@@ -32,7 +80,7 @@ index bcce580..8a05645 100644
      type_id: &str,
      asset_manager: &AssetManager,
      rules: &RuleSet,
-@@ -353,6 +353,72 @@ fn render_cameo(
+@@ -353,6 +353,147 @@ fn render_cameo(
      render_object_cameo(type_id, rules_image, asset_manager, rules, palette)
  }
  
@@ -75,6 +123,81 @@ index bcce580..8a05645 100644
 +        width,
 +        height,
 +    })
++}
++
++/// Rank insignia inputs resolved by the caller from the live simulation:
++/// `rank` is 1 for veteran, 2 for elite; `custom_shp`/`custom_frame` are an
++/// optional Ares `Insignia.*` override (`-1` means the SHP's frame 0).
++pub struct ClientRank {
++    pub rank: u8,
++    pub custom_shp: Option<String>,
++    pub custom_frame: i32,
++}
++
++/// The exact veteran/elite rank insignia the game draws over a unit, as a
++/// client UI picture (`rank:<ObjectRef>:<Rank>@<W>x<H>`). Uses the same
++/// `PIPS.SHP` frames, `PALETTE.PAL` and Ares custom `Insignia.*` SHPs as the
++/// selection overlay, so a client module needs no badge art of its own.
++pub(crate) fn client_rank_entry(
++    info: ClientRank,
++    size: Option<(u32, u32)>,
++    asset_manager: &AssetManager,
++) -> Option<crate::render::sidebar_chrome::RenderedChromeEntry> {
++    let rank = info.rank as usize;
++    let stock_frame = stock_rank_frame(info.rank);
++    let palette = ui_art_candidates(asset_manager, "PALETTE.PAL")
++        .find_map(|asset| Palette::from_bytes(asset.bytes).ok())?;
++
++    // Ares custom insignia SHP has priority over the stock PIPS frame.
++    let custom = info.custom_shp.as_deref().and_then(|name| {
++        let shp = ui_art_candidates(asset_manager, name)
++            .find_map(|asset| decode_cameo_bytes(asset_manager, asset.bytes))?;
++        let frame = if info.custom_frame < 0 {
++            0usize
++        } else {
++            info.custom_frame as usize
++        };
++        Some((shp, frame))
++    });
++    let (shp, frame) = match custom {
++        Some(found) => found,
++        None => {
++            let shp = ui_art_candidates(asset_manager, "PIPS.SHP")
++                .find_map(|asset| decode_cameo_bytes(asset_manager, asset.bytes))?;
++            (shp, stock_frame)
++        }
++    };
++    let frame_rgba = shp.frame_to_rgba(frame, &palette).ok()?;
++    let frame_info = shp.frames.get(frame)?;
++    let full_w = shp.width as u32;
++    let full_h = shp.height as u32;
++    let mut full_rgba = vec![0u8; (full_w * full_h * 4) as usize];
++    blit_frame_into_full_bounds(&mut full_rgba, full_w, full_h, frame_info, &frame_rgba, 4);
++    let (rgba, sw, sh, _, _) = crop_visible_bounds(&full_rgba, full_w, full_h)?;
++    let (rgba, width, height) = match size {
++        Some((w, h)) if w > 0 && h > 0 => {
++            (resize_rgba_contain(&rgba, sw, sh, w, h), w, h)
++        }
++        _ => (rgba, sw, sh),
++    };
++    Some(crate::render::sidebar_chrome::RenderedChromeEntry {
++        rgba,
++        indices: vec![0u8; (width as usize) * (height as usize)],
++        width,
++        height,
++    })
++}
++
++/// Stock `PIPS.SHP` veteran (1) and elite (2) star frames. YR's `conqmd.mix`
++/// inserts an extra magenta pip at frame 12, shifting them from 13/14 to 14/15.
++fn stock_rank_frame(rank: u8) -> usize {
++    if crate::util::ra2_launch::enabled() {
++        if rank == 2 { 14 } else { 13 }
++    } else if rank == 2 {
++        15
++    } else {
++        14
++    }
 +}
 +
 +/// Aspect-preserving nearest-neighbour fit into a `(dw, dh)` box, centered on
@@ -127,30 +250,32 @@ index 1a1471a..3d7ab77 100644
  
  struct ExtraRenderedEntry {
 diff --git a/src/render/sidebar_chrome_layout_art.rs b/src/render/sidebar_chrome_layout_art.rs
-index 92235fd..07cd4da 100644
+index 92235fd..cf8d139 100644
 --- a/src/render/sidebar_chrome_layout_art.rs
 +++ b/src/render/sidebar_chrome_layout_art.rs
-@@ -164,9 +164,10 @@ impl NamedPictures {
+@@ -164,9 +164,11 @@ impl NamedPictures {
          batch: &BatchRenderer,
          asset_manager: &AssetManager,
          source: PictureSource,
 +        rules: Option<&crate::rules::ruleset::RuleSet>,
++        rank_of: Option<&dyn Fn(u64) -> Option<crate::render::sidebar_cameo_atlas::ClientRank>>,
          names: impl IntoIterator<Item = String>,
      ) {
 -        let found = self.render(asset_manager, source, names);
-+        let found = self.render(asset_manager, source, rules, names);
++        let found = self.render(asset_manager, source, rules, rank_of, names);
          if !found {
              return;
          }
-@@ -181,6 +182,7 @@ impl NamedPictures {
+@@ -181,6 +183,8 @@ impl NamedPictures {
          &mut self,
          asset_manager: &AssetManager,
          source: PictureSource,
 +        rules: Option<&crate::rules::ruleset::RuleSet>,
++        rank_of: Option<&dyn Fn(u64) -> Option<crate::render::sidebar_cameo_atlas::ClientRank>>,
          names: impl IntoIterator<Item = String>,
      ) -> bool {
          let mut names: Vec<String> = names.into_iter().collect();
-@@ -216,6 +218,37 @@ impl NamedPictures {
+@@ -216,6 +220,67 @@ impl NamedPictures {
          });
          let mut found = redraw;
          for name in fresh {
@@ -185,10 +310,40 @@ index 92235fd..07cd4da 100644
 +                found = true;
 +                continue;
 +            }
++            // `rank:<ObjectRef>:<Rank>` (optionally `@<W>x<H>`) draws the
++            // game's own veteran/elite insignia for that object (PIPS.SHP or
++            // an Ares custom insignia). The rank token in the name is only a
++            // cache key: when the unit is promoted, a new name is requested.
++            if let Some((prefix, rest)) = name.split_once(':')
++                && prefix.eq_ignore_ascii_case("rank")
++            {
++                let (body, size) = match rest.split_once('@') {
++                    Some((body, dims)) => {
++                        let size = dims
++                            .split_once(['x', 'X'])
++                            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
++                            .filter(|(w, h)| *w > 0 && *w <= 256 && *h > 0 && *h <= 256);
++                        (body, size)
++                    }
++                    None => (rest, None),
++                };
++                let Some(rank_of) = rank_of else { continue };
++                let Some((reference, _rank)) = body.split_once(':') else { continue };
++                let Ok(reference_id) = reference.parse::<u64>() else { continue };
++                let Some(info) = rank_of(reference_id) else { continue };
++                let Some(entry) = crate::render::sidebar_cameo_atlas::client_rank_entry(
++                    info, size, asset_manager,
++                ) else {
++                    continue;
++                };
++                self.rendered.pictures.push((name, [Some(entry), None]));
++                found = true;
++                continue;
++            }
              let frames = match palette.as_ref() {
                  Some(palette) => render_named(route, palette, &name),
                  None => [None, None],
-@@ -343,8 +376,8 @@ mod tests {
+@@ -343,8 +408,8 @@ mod tests {
              ares: false,
          };
          // Nothing to find: no texture is made, the names stay unknown.
@@ -199,7 +354,7 @@ index 92235fd..07cd4da 100644
          let names: Vec<_> = pictures
              .rendered
              .pictures
-@@ -352,12 +385,12 @@ mod tests {
+@@ -352,12 +417,12 @@ mod tests {
              .map(|(name, _)| name.as_str())
              .collect();
          assert_eq!(names, ["x.shp", "y.pcx"]);
