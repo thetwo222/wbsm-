@@ -1,5 +1,5 @@
 diff --git a/src/app/presentation/layout_parts.rs b/src/app/presentation/layout_parts.rs
-index 3c52101..dda72cb 100644
+index 3c52101..876822e 100644
 --- a/src/app/presentation/layout_parts.rs
 +++ b/src/app/presentation/layout_parts.rs
 @@ -172,6 +172,8 @@ pub(crate) struct Placed {
@@ -19,6 +19,24 @@ index 3c52101..dda72cb 100644
                  lines,
                  disabled: false,
                  node: false,
+@@ -606,7 +609,7 @@ impl PartsHud {
+         camera: [f32; 2],
+         font: &BitFont,
+     ) -> &HudPaint {
+-        self.update(parts, tint);
++        self.update(parts, tint, font);
+         let space = HudSpace {
+             origin: camera,
+             scale: 1.0,
+@@ -642,7 +645,7 @@ impl PartsHud {
+     /// `tint`, the two swapped while it is held down; under the pointer the
+     /// fill is `tint` at a quarter ([`HOVER_SHADE`]). A disabled part draws
+     /// in grey instead of `tint`.
+-    fn update(&mut self, parts: &[Placed], tint: [f32; 3]) {
++    fn update(&mut self, parts: &[Placed], tint: [f32; 3], font: &BitFont) {
+         self.nodes.begin();
+         let (side, grey, black) = (rounded(tint), rounded(DISABLED), rounded([0.0; 3]));
+         let shade = rounded(tint.map(|channel| channel * HOVER_SHADE));
 @@ -693,7 +696,16 @@ impl PartsHud {
              let [x, y, width, height] = part.rect;
              if let Some(fill) = part.fill {
@@ -37,7 +55,89 @@ index 3c52101..dda72cb 100644
                  self.fill(part.rect, tint);
                  let inside = grown(part.rect, -1);
                  self.fill(inside, black);
-@@ -873,6 +885,7 @@ mod tests {
+@@ -712,12 +724,7 @@ impl PartsHud {
+                     .max(1);
+                 for (at, words) in part.lines.iter().enumerate() {
+                     let top = y.saturating_add(line.saturating_mul(at as i32));
+-                    self.nodes.text(
+-                        rect_of([x, top, width, line]),
+-                        words,
+-                        tint,
+-                        NodeDraw::default(),
+-                    );
++                    self.draw_text([x, top, width, line], words, tint, font);
+                 }
+                 continue;
+             }
+@@ -747,8 +754,66 @@ impl PartsHud {
+             ];
+             // The text starts at the rect's corner and runs past it as it
+             // needs.
++            self.draw_text(words, &part.text, ink, font);
++        }
++    }
++
++    /// Draw a literal label, switching ink at `\x01RRGGBB` escapes (a private
++    /// inline-colour markup for client panels; six ASCII hex digits follow the
++    /// marker). Ordinary labels contain no `\x01` and draw as one run. Each
++    /// coloured run advances by the font's exact measured width so the words
++    /// stay on one line with no gaps or overlaps.
++    fn draw_text(&mut self, rect: [i32; 4], text: &str, ink: Rgba, font: &BitFont) {
++        let [x, y, width, height] = rect;
++        if !text.contains('\x01') {
+             self.nodes
+-                .text(rect_of(words), &part.text, ink, NodeDraw::default());
++                .text(rect_of(rect), text, ink, NodeDraw::default());
++            return;
++        }
++        let mut cursor = x;
++        let mut color = ink;
++        let mut rest = text;
++        while let Some(at) = rest.find('\x01') {
++            if at > 0 {
++                let chunk = &rest[..at];
++                let advance = font.text_width(chunk) as i32;
++                self.nodes.text(
++                    rect_of([cursor, y, advance.max(1), height]),
++                    chunk,
++                    color,
++                    NodeDraw::default(),
++                );
++                cursor += advance;
++            }
++            let tail = &rest[at + 1..];
++            let hex = tail.as_bytes();
++            if hex.len() < 6 || !hex[..6].iter().all(u8::is_ascii_hexdigit) {
++                // Malformed escape: keep the marker literal and stop parsing.
++                self.nodes.text(
++                    rect_of([cursor, y, width.max(1), height]),
++                    &rest[at..],
++                    color,
++                    NodeDraw::default(),
++                );
++                return;
++            }
++            let rgb = u32::from_str_radix(&tail[..6], 16).unwrap_or(0);
++            color = Rgba(
++                (rgb >> 16) as u8,
++                (rgb >> 8) as u8,
++                rgb as u8,
++                255,
++            );
++            rest = &tail[6..];
++        }
++        if !rest.is_empty() {
++            let advance = font.text_width(rest) as i32;
++            self.nodes.text(
++                rect_of([cursor, y, advance.max(1), height]),
++                rest,
++                color,
++                NodeDraw::default(),
++            );
+         }
+     }
+ 
+@@ -873,6 +938,7 @@ mod tests {
              group: false,
              hidden: false,
              fill: None,

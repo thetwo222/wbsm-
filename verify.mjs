@@ -7,7 +7,9 @@ const P_HEALTH = 3, P_STRENGTH = 4, P_HEALTH_PERCENT = 5, P_TYPE = 0;
 const P_RANK = 14, P_EXPERIENCE = 15, P_TRANSPORT = 18, P_PASSENGER_COUNT = 19;
 const P_SELECTED = 31, P_ARMOR = 29, P_PRIMARY_WEAPON = 50;
 const P_VISIBLE = 156, P_FILL = 163, P_TINT = 166, P_ART = 152, P_LABEL = 151;
-const XP_TINT = 0xFFD038;
+const HP_TINT = 0x3CE63C, XP_TINT = 0xFFD038;
+const COL_LABEL = "\x01A6B2BD", COL_VALUE = "\x01F2F4EE", COL_ARMOR = "\x0186D8FF";
+function plain(s) { return (s ?? "").replace(/\x01[0-9A-Fa-f]{6}/g, ""); }
 const P_X = 6, P_Y = 7, P_WIDTH = 153, P_HEIGHT = 93;
 const PANEL_X = 10, PANEL_Y = 40, PANEL_W = 260, PANEL_H = 124;
 
@@ -129,12 +131,14 @@ function render(refs) {
   const isVis = (n) => Number(n.props.get(P_VISIBLE)) === 1;
   const fills = [...nodes.entries()]
     .filter(([, n]) => n.kind === 7 && isVis(n) && n.props.has(P_FILL))
-    .map(([id, n]) => `${id}=${Number(n.props.get(P_FILL))}${Number(n.props.get(P_TINT)) === XP_TINT ? "Y" : ""}`);
+    .map(([id, n]) => `${id}=${Number(n.props.get(P_FILL))}${Number(n.props.get(P_TINT)) === XP_TINT ? "Y" : Number(n.props.get(P_TINT)) === HP_TINT ? "G" : "?"}`);
   const yellowBars = [...nodes.entries()]
     .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === XP_TINT);
+  const greenBars = [...nodes.entries()]
+    .filter(([, n]) => isVis(n) && n.kind === 7 && Number(n.props.get(P_TINT)) === HP_TINT);
   const qty = [...nodes.entries()]
-    .filter(([, n]) => n.kind === 0 && isVis(n) && /^x\d+$/.test(n.props.get(P_LABEL) ?? ""))
-    .map(([id, n]) => `${id}:${n.props.get(P_LABEL)}`);
+    .filter(([, n]) => n.kind === 0 && isVis(n) && /^x\d+$/.test(plain(n.props.get(P_LABEL))))
+    .map(([id, n]) => `${id}:${plain(n.props.get(P_LABEL))}`);
   const arts = [...nodes.values()]
     .flatMap((n) => (n.props.get(P_ART)?.startsWith("cameo:") ? [n.props.get(P_ART)] : []));
   const bgs = [...nodes.values()]
@@ -144,7 +148,7 @@ function render(refs) {
     .map(([id, n]) => `${id}:${n.props.get(P_ART)}`);
   const labels = [...nodes.entries()]
     .filter(([, n]) => isVis(n) && n.kind === 0)
-    .map(([, n]) => n.props.get(P_LABEL) ?? "");
+    .map(([, n]) => plain(n.props.get(P_LABEL)));
   console.log(`selection=${refs.length} visibleNodes=${visible.length}`);
   console.log(`  bg arts=[${[...new Set(bgs)].join(", ")}] visible bars=[${fills.join(", ")}] qty=[${qty.join(", ")}]`);
   console.log(`  cameo arts=[${[...new Set(arts)].join(", ")}] slots=[${slotArts.join(", ")}] logs=[${log.join(" | ")}]`);
@@ -179,9 +183,16 @@ function render(refs) {
   const wantYellow = refs.length === 0 || refs.length > 18 ? 0 : refs.length === 1 ? 1 : refs.length;
   if (yellowBars.length !== wantYellow)
     throw new Error(`yellow XP bars: got ${yellowBars.length}, want ${wantYellow}`);
+  if (greenBars.length !== wantYellow)
+    throw new Error(`green HP bars: got ${greenBars.length}, want ${wantYellow}`);
   if (refs.length === 1) {
     if (!labels.some((l) => l.includes("装甲 钢板"))) throw new Error("armor name not shown");
     if (labels.some((l) => l.includes("装甲 2"))) throw new Error("numeric armor still shown");
+    const raw = [...nodes.values()].filter((n) => isVis(n) && n.kind === 0).map((n) => n.props.get(P_LABEL) ?? "");
+    if (!raw.some((s) => s.includes(`${COL_LABEL}HP ${COL_VALUE}`)))
+      throw new Error("HP label/value colours not separated");
+    if (!raw.some((s) => s.includes(`${COL_LABEL}  \u88c5\u7532 ${COL_ARMOR}`)))
+      throw new Error("armor name colour not separated");
     const wantBadges = (rankByRef.get(refs[0]) ?? 0) >= 1 ? 1 : 0;
     if (badges.length !== wantBadges)
       throw new Error(`single rank badge: got ${badges.length}, want ${wantBadges}`);

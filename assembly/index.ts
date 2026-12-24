@@ -76,8 +76,16 @@ const P_VISIBLE: i32 = 156;
 const P_FILL: i32 = 163;
 const P_TINT: i32 = 166;
 const P_BACKDROP: i32 = 229;
-/// 0xFFD038: the yellow experience bar's colour (`Tint` on a Bar node).
+/// Frameless bar fills (`Tint` on a Bar node): RTS green for health, gold for XP.
+const HP_TINT: i64 = 0x3CE63C;
 const XP_TINT: i64 = 0xFFD038;
+/// Inline label colours (`\x01RRGGBB` in a Text node's Label), following the
+/// RTS convention: muted labels, bright numbers, cyan armour type, gold names.
+const COL_LABEL: i64 = 0xA6B2BD;
+const COL_VALUE: i64 = 0xF2F4EE;
+const COL_ARMOR: i64 = 0x86D8FF;
+const COL_TITLE: i64 = 0xFFE08A;
+const COL_RANK: i64 = 0xFFD038;
 
 const KIND_TYPE: i64 = 1 << 48;
 const NAME_KIND_TECHNO_TYPE: i32 = 0;
@@ -208,6 +216,15 @@ function ensureBuffers(): void {
 function emitByte(b: u8): void {
   if (textLen < 512) store<u8>(bufText + textLen, b);
   textLen++;
+}
+
+/// Private inline colour escape: 0x01 + six ASCII hex digits (RRGGBB).
+function emitColor(rgb: i64): void {
+  emitByte(1);
+  for (let shift: i32 = 20; shift >= 0; shift -= 4) {
+    let n = <i32>((rgb >> shift) & 0xF);
+    emitByte(<u8>(n < 10 ? 48 + n : 55 + n));
+  }
 }
 
 function emitStr(s: string): void {
@@ -458,6 +475,7 @@ function buildSinglePanel(): void {
   nodeSubtitle = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 86, 180, 18, 0), 4);
   nodeStatsHp = registerSingle(place(KIND_TEXT, PANEL_X + 72, PANEL_Y + 70, 180, 18, 0), 5);
   nodeHpBar = registerSingle(place(KIND_BAR, PANEL_X + 6, PANEL_Y + 64, 246, 6, 0), 6);
+  client_set(nodeHpBar, P_TINT, HP_TINT);
   nodeStatsCombat = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 42, 246, 18, 0), 7);
   nodeStatsExtra = registerSingle(place(KIND_TEXT, PANEL_X + 6, PANEL_Y + 24, 246, 18, 0), 8);
   // Cargo cameo strip along the bottom, shown only for transports with cargo.
@@ -503,7 +521,9 @@ function buildMultiPanel(): void {
     let img = place(KIND_IMAGE, x + 2, y + 8, SLOT_ART_W, SLOT_ART_H, 0);
     store<i64>(base, img);
     if (img == 0) continue;
-    store<i64>(base + 8, place(KIND_BAR, x + 2, y + 4, SLOT_BAR_W, SLOT_BAR_H, 0));
+    let hp = place(KIND_BAR, x + 2, y + 4, SLOT_BAR_W, SLOT_BAR_H, 0);
+    client_set(hp, P_TINT, HP_TINT);
+    store<i64>(base + 8, hp);
     store<i64>(base + 16, place(KIND_TEXT, x + 2, y, SLOT_BAR_W, 8, 0));
     // Rank insignia over the cameo's top-right corner (created last = on top).
     store<i64>(base + 24, place(KIND_IMAGE, x + 28, y + 22, RANK_BADGE_W, RANK_BADGE_H, 0));
@@ -669,11 +689,13 @@ function renderSingle(unit: i64, count: i32): void {
     }
   }
   textLen = 0;
+  emitColor(COL_TITLE);
   for (let i: i32 = 0; i < titleLen; i++) emitByte(load<u8>(titlePtr + i));
   cacheTitle = setTextCached(nodeTitle, cacheTitle);
 
   textLen = 0;
   if (count > 1) {
+    emitColor(COL_VALUE);
     emitByte(120); // 'x'
     emitNum(<i64>count);
   }
@@ -692,10 +714,14 @@ function renderSingle(unit: i64, count: i32): void {
 
   // Subtitle: category, rank, type ID.
   textLen = 0;
+  emitColor(COL_LABEL);
   emitStr(categoryName(getProp(unit, P_CATEGORY)));
   emitStr(" / ");
+  emitColor(rank >= 1 ? COL_RANK : COL_LABEL);
   emitStr(rankName(rank));
+  emitColor(COL_LABEL);
   emitStr(" / ");
+  emitColor(COL_VALUE);
   for (let i: i32 = 0; i < typeLen; i++) emitByte(load<u8>(bufTmp + i));
   cacheSubtitle = setTextCached(nodeSubtitle, cacheSubtitle);
 
@@ -710,7 +736,9 @@ function renderSingle(unit: i64, count: i32): void {
   }
 
   textLen = 0;
+  emitColor(COL_LABEL);
   emitStr("HP ");
+  emitColor(COL_VALUE);
   let hp = getProp(unit, P_HEALTH);
   let strength = getProp(unit, P_STRENGTH);
   if (hp >= 0) emitNum(hp); else emitByte(45);
@@ -726,7 +754,9 @@ function renderSingle(unit: i64, count: i32): void {
       let n = load<i32>(bufScratch + 8);
       if (n > 0 && n <= 64) armorLen = n;
     }
+    emitColor(COL_LABEL);
     emitStr("  \u88c5\u7532 ");
+    emitColor(COL_ARMOR);
     if (armorLen > 0) {
       emitArmorName(armorPtr, armorLen);
     } else {
@@ -738,74 +768,94 @@ function renderSingle(unit: i64, count: i32): void {
   // Combat stats: weapon Damage/Range live on the WeaponType named by
   // PrimaryWeapon; Speed/Cost live on the TechnoType.
   textLen = 0;
+  emitColor(COL_LABEL);
   let weapon = getProp(unit, P_PRIMARY_WEAPON);
   if (weapon >= 0) {
     let damage = getWeaponProp(<i32>weapon, P_DAMAGE);
     if (damage >= 0) {
       emitStr("\u706b\u529b ");
+      emitColor(COL_VALUE);
       emitNum(damage);
+      emitColor(COL_LABEL);
       emitStr("  ");
     }
     let range = getWeaponProp(<i32>weapon, P_RANGE);
     if (range >= 0) {
       emitStr("\u5c04\u7a0b ");
+      emitColor(COL_VALUE);
       emitNum(range / 256);
+      emitColor(COL_LABEL);
       emitStr("  ");
     }
   }
   let speed = getTypeProp(tyId, P_SPEED);
   if (speed >= 0) {
     emitStr("\u901f\u5ea6 ");
+    emitColor(COL_VALUE);
     emitNum(speed);
+    emitColor(COL_LABEL);
     emitStr("  ");
   }
   let cost = getTypeProp(tyId, P_COST);
   if (cost >= 0) {
     emitStr("\u4ef7\u683c ");
+    emitColor(COL_VALUE);
     emitNum(cost);
   }
   cacheCombat = setTextCached(nodeStatsCombat, cacheCombat);
 
   // Extra line: ammo, ore, passengers, power, experience.
   textLen = 0;
+  emitColor(COL_LABEL);
   let ammo = getProp(unit, P_AMMO);
   if (ammo >= 0) {
     emitStr("\u5f39\u836f ");
+    emitColor(COL_VALUE);
     emitNum(ammo);
     let maxAmmo = getTypeProp(tyId, P_INITIAL_AMMO);
     if (maxAmmo >= 0) {
       emitByte(47);
       emitNum(maxAmmo);
     }
+    emitColor(COL_LABEL);
     emitStr("  ");
   }
   let storage = getProp(unit, P_STORAGE);
   if (storage >= 0) {
     emitStr("\u8f7d\u77ff ");
+    emitColor(COL_VALUE);
     emitNum(storage);
+    emitColor(COL_LABEL);
     emitStr("  ");
   }
   let passengers = getProp(unit, P_PASSENGER_COUNT);
   if (passengers >= 0) {
     emitStr("\u8f7d\u5458 ");
+    emitColor(COL_VALUE);
     emitNum(passengers);
+    emitColor(COL_LABEL);
     emitStr("  ");
   }
   let output = getTypeProp(tyId, P_POWER_OUTPUT);
   if (output >= 0) {
     emitStr("\u7535\u529b +");
+    emitColor(COL_VALUE);
     emitNum(output);
+    emitColor(COL_LABEL);
     emitStr("  ");
   }
   let drain = getTypeProp(tyId, P_POWER_DRAIN);
   if (drain >= 0) {
     emitStr("\u8017\u7535 -");
+    emitColor(COL_VALUE);
     emitNum(drain);
+    emitColor(COL_LABEL);
     emitStr("  ");
   }
   let exp = getProp(unit, P_EXPERIENCE);
   if (exp >= 0) {
     emitStr("\u7ecf\u9a8c ");
+    emitColor(COL_RANK);
     emitNum(exp);
     emitByte(37); // '%'
   }
@@ -868,6 +918,7 @@ function renderPassengers(unit: i64, total: i64): void {
     if (hArt != cArt) store<u32>(cOff, hArt);
 
     textLen = 0;
+    emitColor(COL_VALUE);
     emitByte(120); // 'x'
     emitNum(<i64>load<u32>(passCounts + i * 4));
     let cQty = load<u32>(cOff + 4);
@@ -889,7 +940,9 @@ function renderMulti(count: i32): void {
   cacheMultiShown = shown;
 
   textLen = 0;
+  emitColor(COL_VALUE);
   emitNum(<i64>count);
+  emitColor(COL_LABEL);
   emitStr(" \u4e2a\u5355\u4f4d");
   cacheMultiCount = setTextCached(nodeMultiCount, cacheMultiCount);
 
@@ -973,7 +1026,9 @@ function renderAggregate(count: i32): void {
   cacheMultiShown = shown;
 
   textLen = 0;
+  emitColor(COL_VALUE);
   emitNum(<i64>count);
+  emitColor(COL_LABEL);
   emitStr(" \u4e2a\u5355\u4f4d");
   cacheMultiCount = setTextCached(nodeMultiCount, cacheMultiCount);
 
@@ -992,6 +1047,7 @@ function renderAggregate(count: i32): void {
     if (hArt != cArt) store<u32>(cacheOff, hArt);
 
     textLen = 0;
+    emitColor(COL_VALUE);
     emitByte(120); // 'x'
     emitNum(<i64>load<u32>(aggCounts + i * 4));
     let cQty = load<u32>(cacheOff + 4);
